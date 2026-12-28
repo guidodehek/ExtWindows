@@ -10,55 +10,72 @@ permissions:
 
 jobs:
   build:
-    name: Build Windows x64 executable
-    runs-on: windows-latest
-
-    defaults:
-      run:
-        shell: msys2 {0}
-
+    name: Cross-build Windows x64 executable
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout source
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
-      - name: Install MinGW-w64 (UCRT64)
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            make
-            autoconf
-            automake
-            libtool
-            perl
-            git
-            diffutils
+      - name: Install MinGW-w64 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 \
+            binutils-mingw-w64-x86-64 \
+            make autoconf automake libtool perl git ca-certificates
 
       - name: Download e2fsprogs 1.47.2
         run: |
-          E2SRC="$(cygpath -u "$RUNNER_TEMP")/e2fsprogs"
-          git clone --depth 1 --branch v1.47.2 \
-            https://github.com/tytso/e2fsprogs.git "$E2SRC"
+          E2SRC="$RUNNER_TEMP/e2fsprogs"
+          git init "$E2SRC"
+          git -C "$E2SRC" remote add origin https://github.com/tytso/e2fsprogs.git
+          git -C "$E2SRC" fetch --depth 1 origin refs/tags/v1.47.2
+          git -C "$E2SRC" checkout --detach "FETCH_HEAD^{commit}"
+          test "$(git -C "$E2SRC" rev-parse HEAD)" = \
+            c3cce4a07efefc62bc7fc57a678cb870af27d0f2
           echo "E2SRC=$E2SRC" >> "$GITHUB_ENV"
 
       - name: Build ExtWindows
-        run: |
-          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
-          CC=x86_64-w64-mingw32-gcc \
-            E2SRC="$E2SRC" \
-            sh ./build.sh
+        env:
+          CC: x86_64-w64-mingw32-gcc
+          WINDRES: x86_64-w64-mingw32-windres
+        run: sh ./build.sh
 
       - name: Verify executable
         run: |
           test -s dist/ExtWindows.exe
           file dist/ExtWindows.exe
+          x86_64-w64-mingw32-objdump -f dist/ExtWindows.exe
 
       - name: Upload executable
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ExtWindows-Windows-x64
           path: dist/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 10
+
+  broker-range-tests:
+    name: Test privileged broker I/O boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Compile and run range tests
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -Isrc \
+            tests/test_broker_ranges.c -o "$RUNNER_TEMP/test-broker-ranges"
+          "$RUNNER_TEMP/test-broker-ranges"
+
+  parser-fuzz:
+    name: Fuzz ext filesystem parser
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+      - name: Build and fuzz parser
+        run: FUZZ_SECONDS=30 sh tests/fuzz.sh

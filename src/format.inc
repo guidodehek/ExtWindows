@@ -20,9 +20,15 @@ static const char *contents(source *s)
 
 static DRIVE_LAYOUT_INFORMATION_EX *layout(HANDLE h)
 {
-    DWORD size = sizeof(DRIVE_LAYOUT_INFORMATION_EX) + 128 * sizeof(PARTITION_INFORMATION_EX), got;
+    const DWORD capacity = 256;
+    DWORD size = (DWORD)(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+                         + capacity * sizeof(PARTITION_INFORMATION_EX)), got;
     DRIVE_LAYOUT_INFORMATION_EX *l = malloc(size);
-    if (l && DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, l, size, &got, NULL)) return l;
+    if (l && disk_ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, l, size, &got)
+        && got >= offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+        && l->PartitionCount <= capacity
+        && l->PartitionCount <= (got - offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry))
+                               / sizeof(PARTITION_INFORMATION_EX)) return l;
     free(l);
     return NULL;
 }
@@ -34,6 +40,34 @@ static int is_linux(const PARTITION_INFORMATION_EX *p)
     return p->PartitionStyle == PARTITION_STYLE_GPT && IsEqualGUID(&p->Gpt.PartitionType, &linux_data);
 }
 
+static int format_partition_range_valid(const DRIVE_LAYOUT_INFORMATION_EX *layout,
+                                        DWORD index, uint64_t disk_len)
+{
+    const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[index];
+    uint64_t off, len, end;
+    DWORD i;
+    if (!p->PartitionNumber || p->StartingOffset.QuadPart < 0 || p->PartitionLength.QuadPart <= 0)
+        return 0;
+    off = (uint64_t)p->StartingOffset.QuadPart;
+    len = (uint64_t)p->PartitionLength.QuadPart;
+    if (off > disk_len || len > disk_len - off) return 0;
+    end = off + len;
+    for (i = 0; i < layout->PartitionCount; i++) {
+        const PARTITION_INFORMATION_EX *other = &layout->PartitionEntry[i];
+        uint64_t other_off, other_len;
+        if (i == index || !other->PartitionNumber) continue;
+        if (other->StartingOffset.QuadPart < 0 || other->PartitionLength.QuadPart <= 0) return 0;
+        if (other->PartitionStyle == PARTITION_STYLE_MBR
+            && (other->Mbr.PartitionType == 0x05 || other->Mbr.PartitionType == 0x0F
+                || other->Mbr.PartitionType == 0x85)) continue;
+        other_off = (uint64_t)other->StartingOffset.QuadPart;
+        other_len = (uint64_t)other->PartitionLength.QuadPart;
+        if (other_off > disk_len || other_len > disk_len - other_off) return 0;
+        if (off < other_off + other_len && other_off < end) return 0;
+    }
+    return 1;
+}
+
 static void list_partitions(void)
 {
     int disk;
@@ -41,13 +75,14 @@ static void list_partitions(void)
     for (disk = 0; disk < 32; disk++) {
         source s = {0};
         DRIVE_LAYOUT_INFORMATION_EX *l;
-        s.h = open_disk(disk, 0, &s.sector);
+        s.h = open_disk(disk, 0, &s.sector, &s.disk_len);
         if (s.h == INVALID_HANDLE_VALUE) continue;
         if ((l = layout(s.h))) {
             for (i = 0; i < l->PartitionCount; i++) {
                 PARTITION_INFORMATION_EX *p = &l->PartitionEntry[i];
-                if (!p->PartitionNumber || !p->PartitionLength.QuadPart) continue;
-                s.base = p->StartingOffset.QuadPart; s.len = p->PartitionLength.QuadPart;
+                if (!format_partition_range_valid(l, i, s.disk_len)) continue;
+                s.base = (uint64_t)p->StartingOffset.QuadPart;
+                s.len = (uint64_t)p->PartitionLength.QuadPart;
                 wprintf(L"disk %d  partition %lu  %8.1f GB  %hs%ls\n", disk, p->PartitionNumber,
                         s.len / 1e9, contents(&s), is_linux(p) ? L"  [Linux type, can be formatted]" : L"");
             }
@@ -83,10 +118,11 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     DWORD i;
     int nlocks = 0, was_running, rc = 1;
 
-    s.h = open_disk(disk, 1, &s.sector);
+    s.h = open_disk(disk, 1, &s.sector, &s.disk_len);
     if (s.h == INVALID_HANDLE_VALUE || !(l = layout(s.h))) { wprintf(L"Cannot open disk %d.\n", disk); return 1; }
     for (i = 0; i < l->PartitionCount; i++)
-        if (l->PartitionEntry[i].PartitionNumber == number && l->PartitionEntry[i].PartitionLength.QuadPart)
+        if (l->PartitionEntry[i].PartitionNumber == number
+            && format_partition_range_valid(l, i, s.disk_len))
             p = &l->PartitionEntry[i];
     if (!p) { wprintf(L"No such partition.\n"); goto out; }
     if (!is_linux(p)) {
@@ -94,7 +130,8 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
                 L"That protects Windows partitions. Set the type with diskpart first (see README).\n");
         goto out;
     }
-    s.base = p->StartingOffset.QuadPart; s.len = p->PartitionLength.QuadPart;
+    s.base = (uint64_t)p->StartingOffset.QuadPart;
+    s.len = (uint64_t)p->PartitionLength.QuadPart;
     wprintf(L"\nDisk %d, partition %lu, %.1f GB, currently: %hs\nEVERYTHING ON IT WILL BE LOST.\n",
             disk, number, s.len / 1e9, contents(&s));
     if (!yes) {
@@ -118,6 +155,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     nlocks = lock_volumes(disk, s.base, s.len, locks);
     if (nlocks < 0) { nlocks = 0; wprintf(L"The partition is in use. Close programs using it.\n"); }
     else {
+        s.write_allowed = 1;
         dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
         wprintf(L"Formatting...\n");
         rc = efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);

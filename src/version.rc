@@ -1,8 +1,8 @@
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,4,0,0
- PRODUCTVERSION 0,4,0,0
+ FILEVERSION 0,4,1,0
+ PRODUCTVERSION 0,4,1,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "guidodehek\0"
             VALUE "FileDescription", "ExtWindows - ext2/ext3/ext4 filesystem driver\0"
-            VALUE "FileVersion", "0.4.0\0"
+            VALUE "FileVersion", "0.4.1\0"
             VALUE "InternalName", "ExtWindows\0"
             VALUE "OriginalFilename", "ExtWindows.exe\0"
             VALUE "ProductName", "ExtWindows\0"
-            VALUE "ProductVersion", "0.4.0\0"
+            VALUE "ProductVersion", "0.4.1\0"
             VALUE "LegalCopyright", "Copyright (C) guidodehek\0"
         END
     END
