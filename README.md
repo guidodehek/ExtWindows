@@ -27,7 +27,8 @@ ExtWindows.exe mount C:\test\linux.img X:
 ## Install
 
 Run `install.cmd` as an administrator. The installer registers the ExtWindows service
-and adds an Explorer context-menu command for ext4 drives. The service automatically
+and adds an **ExtWindows** Explorer submenu for ext4 drives, with **Version**, **Format...**,
+and **Unmount** commands. The service automatically
 mounts detected ext partitions using the first available drive letter from `L:` onward.
 
 ```console
