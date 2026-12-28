@@ -104,7 +104,11 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             goto out;
         }
     } else wprintf(L"Confirmation skipped because -y was specified.\n");
+    wprintf(L"Stopping the ExtWindows service and locking the partition...\n");
+    fflush(stdout);
     if ((was_running = service_control(0)) < 0) { wprintf(L"Could not stop the ExtWindows service.\n"); goto out; }
+    wprintf(L"Checking for open Windows volume handles...\n");
+    fflush(stdout);
     nlocks = lock_volumes(disk, s.base, s.len, locks);
     if (nlocks < 0) { nlocks = 0; wprintf(L"The partition is in use. Close programs using it.\n"); }
     else {
