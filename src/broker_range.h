@@ -36,8 +36,8 @@ static inline int broker_io_range(uint64_t partition_base, uint64_t partition_le
         partition_end = partition_base + partition_len;
         if (first < partition_base || end > partition_end) return -1;
     }
-    if (first > disk_length || end - first > disk_length - first) return -1;
     if (end < first || end - first > 0x7fffffffU) return -1;
+    if (first > disk_length || end - first > disk_length - first) return -1;
     span->disk_offset = first;
     span->buffer_offset = absolute - first;
     span->span = (uint32_t)(end - first);
