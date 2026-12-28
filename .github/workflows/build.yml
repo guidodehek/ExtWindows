@@ -1,0 +1,65 @@
+
+name: Build ExtWindows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows x64 executable
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            autoconf
+            automake
+            libtool
+            perl
+            git
+            diffutils
+
+      - name: Download e2fsprogs 1.47.2
+        run: |
+          E2SRC="$(cygpath -u "$RUNNER_TEMP")/e2fsprogs"
+          git clone --depth 1 --branch v1.47.2 \
+            https://github.com/tytso/e2fsprogs.git "$E2SRC"
+          echo "E2SRC=$E2SRC" >> "$GITHUB_ENV"
+
+      - name: Build ExtWindows
+        run: |
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          CC=x86_64-w64-mingw32-gcc \
+            E2SRC="$E2SRC" \
+            sh ./build.sh
+
+      - name: Verify executable
+        run: |
+          test -s dist/ExtWindows.exe
+          file dist/ExtWindows.exe
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExtWindows-Windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
