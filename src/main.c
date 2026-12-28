@@ -810,6 +810,53 @@ static HANDLE stop_event, rescan_event, suspend_event, suspended_event;
 static volatile LONG suspended;
 static const wchar_t *service_reader;
 
+/* Authorize normal unmount for the configured drive readers; force is admin-only. */
+static int pipe_caller_authorized(HANDLE pipe, int force)
+{
+    HANDLE token = NULL;
+    BYTE sidbuf[SECURITY_MAX_SID_SIZE];
+    DWORD sidlen = sizeof sidbuf;
+    PSID check_sid = (PSID)sidbuf;
+    BOOL member = FALSE, impersonated = FALSE;
+    int allowed = 0;
+
+    impersonated = ImpersonateNamedPipeClient(pipe);
+    if (!impersonated || !OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
+        goto done;
+
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, check_sid, &sidlen))
+        goto done;
+    if (CheckTokenMembership(token, check_sid, &member) && member) {
+        allowed = 1;
+        goto done;
+    }
+    if (force) goto done;
+
+    if (service_reader && !wcscmp(service_reader, L"*")) {
+        sidlen = sizeof sidbuf;
+        if (CreateWellKnownSid(WinInteractiveSid, NULL, check_sid, &sidlen)
+            && CheckTokenMembership(token, check_sid, &member) && member)
+            allowed = 1;
+    } else if (service_reader) {
+        PSID configured = NULL;
+        DWORD needed = 0;
+        TOKEN_USER *user = NULL;
+        if (ConvertStringSidToSidW(service_reader, &configured)) {
+            GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+            if (needed && (user = (TOKEN_USER *)malloc(needed))
+                && GetTokenInformation(token, TokenUser, user, needed, &needed))
+                allowed = EqualSid(user->User.Sid, configured) != FALSE;
+            free(user);
+            LocalFree(configured);
+        }
+    }
+
+done:
+    if (token) CloseHandle(token);
+    if (impersonated) RevertToSelf();
+    return allowed;
+}
+
 static void report(DWORD state, DWORD error)
 {
     SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, 0, error, 0, 0, 30000 };
@@ -846,8 +893,12 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     SECURITY_ATTRIBUTES sa;
     wchar_t sddl[512];
     (void)unused;
-    /* Unmount changes global volume state. Keep the control pipe administrator-only. */
-    wcscpy(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    /* Match the configured mounted-drive readers for normal unmount. Force is
+       separately checked against the caller's impersonated administrator token. */
+    if (service_reader && !wcscmp(service_reader, L"*"))
+        wcscpy(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    else
+        _snwprintf(sddl, 511, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%ls)", service_reader);
     sddl[511] = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) return 1;
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
@@ -872,21 +923,8 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
                 if (got == sizeof request && (request[0] == L'U' || request[0] == L'F') && request[1] == L':'
                     && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
-                    int i, authorized = 0;
-                    HANDLE token = NULL;
-                    BYTE admin_buffer[SECURITY_MAX_SID_SIZE];
-                    DWORD admin_size = sizeof admin_buffer;
-                    PSID admin_sid = (PSID)admin_buffer;
-                    /* Check the impersonated caller, not the service's SYSTEM token. */
-                    if (ImpersonateNamedPipeClient(pipe)) {
-                        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)
-                            && CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid, &admin_size)) {
-                            BOOL member = FALSE;
-                            if (CheckTokenMembership(token, admin_sid, &member)) authorized = member != FALSE;
-                        }
-                        if (token) CloseHandle(token);
-                        RevertToSelf();
-                    }
+                    int i;
+                    int authorized = pipe_caller_authorized(pipe, request[0] == L'F');
                     if (authorized) {
                     EnterCriticalSection(&mounts_guard);
                     for (i = 0; i < MAX_MOUNTS; i++)
@@ -911,7 +949,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                             break;
                         }
                     LeaveCriticalSection(&mounts_guard);
-                    }
+                    } else reply.result = 3; /* caller is not allowed to perform this operation */
                 }
                 WriteFile(pipe, &reply, sizeof reply, &sent, NULL);
             }
@@ -951,6 +989,11 @@ static int request_unmount(const wchar_t *drive, int force)
     if (reply.result == 2) {
         wprintf(L"Cannot unmount %ls; these files or folders still have open handles:\n%ls", drive, reply.paths[0] ? reply.paths : L"  (Windows did not report a path)\n");
         wprintf(L"Close the listed items (or the applications using them) and try again.\n");
+        return 1;
+    }
+    if (reply.result == 3) {
+        wprintf(force ? L"Force unmount requires an administrator account.\n"
+                      : L"You are not authorized to unmount this ExtWindows drive.\n");
         return 1;
     }
     if (reply.result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
