@@ -27,18 +27,18 @@ ExtWindows.exe mount C:\test\linux.img X:
 ## Install
 
 Run `install.cmd` as an administrator. The installer registers the ExtWindows service
-and adds an **ExtWindows** Explorer submenu for ext4 drives, with **Version**, **Format...**,
+and adds a machine-wide **ExtWindows** Explorer submenu to drive context menus, with **Version**, **Format...**,
 and **Unmount** commands. The service automatically
 mounts detected ext partitions using the first available drive letter from `L:` onward.
 
 ```console
-ExtWindows.exe install [--all-users] [--read-only]
+ExtWindows.exe install [--current-user] [--read-only]
 ExtWindows.exe uninstall
 ```
 
-By default only the installing account can use the mounted drives. `--all-users`
-allows interactive users to access the drives. The Explorer menu is registered for
-the installing account.
+By default all interactive users can access the mounted drives, and the Explorer menu is
+registered machine-wide. Use `--current-user` to restrict the mounted-drive ACL to the
+installing account. The older `--all-users` option remains accepted.
 
 When ExtWindows mounts a partition that Windows has exposed as a raw drive letter
 (for example `D:`), it attempts to remove that raw drive-letter mount point while the
