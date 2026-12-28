@@ -30,7 +30,10 @@ if [ ! -f "$W/lib/libext2fs.a" ] || [ ! -f "$W/lib/libcom_err.a" ]; then
     set -eu
     cd "$W"
     echo "+ $E2SRC/configure --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag"
-    # e2fsprogs uses #warning in a host-side type probe when generic types are expected\n    # during cross-compilation. Do not emit those informational probe warnings.\n    BUILD_CC="${BUILD_CC:-gcc} -Wno-cpp" PKG_CONFIG=false \\\n      "$E2SRC/configure" --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag
+    # e2fsprogs uses #warning in a host-side type probe when generic types are expected
+    # during cross-compilation. Do not emit those informational probe warnings.
+    BUILD_CC="${BUILD_CC:-gcc} -Wno-cpp" PKG_CONFIG=false \
+      "$E2SRC/configure" --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag
     echo "+ make -C util subst"
     make -C util subst ${V:+V=$V}
     echo "+ make -C lib/et"
