@@ -24,7 +24,7 @@ enum {
     EW_OPEN = 1, EW_SHUTDOWN, EW_SYNC, EW_SPACE, EW_GETATTR, EW_EPOCH,
     EW_LOOKUP, EW_LOCKED, EW_READ, EW_WRITE, EW_TRUNCATE, EW_SET_MTIME,
     EW_CREATE, EW_CAN_REMOVE, EW_REMOVE, EW_RENAME, EW_DIR_PAGE,
-    EW_UUID, EW_SET_WRITE_FAILED
+    EW_SET_WRITE_FAILED
 };
 
 typedef struct { DWORD magic, type, size; } ew_frame;
@@ -524,13 +524,6 @@ int efs_worker_main(const wchar_t *pipe_name)
             free(entries);
             break;
         }
-        case EW_UUID: {
-            uint8_t uuid[16];
-            NEED(0);
-            if (!opened || dev.read(&dev, 1024 + 0x68, uuid, sizeof uuid)) { rc = EFS_IO; break; }
-            rc = EFS_OK; EW_OUT(uuid);
-            break;
-        }
         case EW_SET_WRITE_FAILED:
             NEED(0); dev.write_failed = 1; rc = EFS_OK; break;
         default: break;
@@ -974,13 +967,6 @@ int efs_remote_dir_page(efs_remote *r, uint32_t ino, const u16 *marker, size_t m
             }
         }
     }
-    if (p) EW_FREE_RESULT(p);
-    return rc;
-}
-int efs_remote_uuid(efs_remote *r, uint8_t uuid[16])
-{
-    BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_UUID, NULL, 0, &p, &n);
-    if (rc == 0 && n == 16) memcpy(uuid, p, 16); else if (rc == 0) rc = -1;
     if (p) EW_FREE_RESULT(p);
     return rc;
 }
