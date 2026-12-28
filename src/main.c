@@ -340,7 +340,7 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
     if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
-    if (r) { free(h); return status(r); }
+    if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
     return STATUS_SUCCESS;
 }
@@ -358,7 +358,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
     if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
-    if (r) { free(h); return status(r); }
+    if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
     return STATUS_SUCCESS;
 }
