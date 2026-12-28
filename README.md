@@ -1,4 +1,4 @@
-# ext4mount 0.3 (experimental)
+# ext4mount
 
 Ext2/ext3/ext4 partitions as drive letters.
 
