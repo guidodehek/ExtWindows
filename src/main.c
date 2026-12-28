@@ -934,15 +934,9 @@ static int explorer_menu(int install, const wchar_t *exe)
 
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    /* A cascading-menu anchor must have an explicitly empty default value;
-       otherwise Explorer treats it as an ordinary verb and tries to open it. */
-    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
-    if (r == ERROR_SUCCESS)
-        /* An explicit empty default value is important: without it Explorer may
-       treat this cascading-menu parent as a normal verb and try to execute it. */
-    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
-    if (r == ERROR_SUCCESS)
-        r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
+    /* Microsoft documents the parent default value as unset (not an
+       explicitly empty string). The key was deleted above, so only set MUIVerb. */
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return 1;
 
@@ -1179,7 +1173,14 @@ done:
 static int run(int argc, wchar_t **argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) { allow_write = 0; argc--; }
+    if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) {
+        if (argc > 1 && !wcscmp(argv[1], L"install")) {
+            wprintf(L"Install does not support --read-only. Use --all-users (default) or --current-user.\n");
+            return 1;
+        }
+        allow_write = 0;
+        argc--;
+    }
     if (argc == 3 && !wcscmp(argv[1], L"service")) {
         SERVICE_TABLE_ENTRYW table[] = { { (PWSTR)SERVICE, service_main }, { NULL, NULL } };
         service_reader = argv[2];
@@ -1229,10 +1230,10 @@ static int run(int argc, wchar_t **argv)
         unmount(&mounts[0], 1);
         return 0;
     }
-    wprintf(L"ExtWindows %hs - ext2/3/4 drive letters\n"
+    wprintf(L"ExtWindows - ext2/3/4 drive tool.\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
-            L"  ExtWindows install [--current-user] [--read-only]\n  ExtWindows uninstall\n"
+            L"  ExtWindows install [--all-users | --current-user]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
             L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
             L"  ExtWindows create-image <file> <megabytes>\n"
