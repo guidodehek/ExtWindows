@@ -72,9 +72,11 @@ sync. A normal unmount is refused while ExtWindows still has open file or
 directory handles. The command reports the paths of tracked open files and
 directories to help identify what is keeping the volume busy.
 
-Close applications and Explorer windows using the drive, then retry the normal
-unmount. If a raw Windows drive letter was hidden when the partition was mounted,
-ExtWindows attempts to restore it after unmounting.
+A user allowed to access the mounted drive can perform a normal unmount without
+elevation. In the default all-users installation, this means any interactive user;
+with `--current-user`, it means the installing account. Administrators can also
+perform normal unmounts. If a raw Windows drive letter was hidden when the partition
+was mounted, ExtWindows attempts to restore it after unmounting.
 
 ### Force unmount
 
@@ -86,10 +88,11 @@ ExtWindows.exe unmount L: -f
 ExtWindows.exe unmount -f L:
 ```
 
-**Use force unmount with care.** Applications may still be using files on the
-volume. Forcing the unmount can interrupt those applications and may cause
-pending writes or other data to be lost. Whenever possible, close the files
-and applications and use a normal unmount instead.
+**Force unmount requires an administrator account. Use it with care.**
+Applications may still be using files on the volume. Forcing the unmount can
+interrupt those applications and may cause pending writes or other data to be
+lost. Whenever possible, close the files and applications and use a normal
+unmount instead.
 
 ## Formatting and inspection
 
