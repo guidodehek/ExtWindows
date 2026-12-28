@@ -138,6 +138,9 @@ static int interactive_format(void)
     if (wscanf(L"%u", &number) != 1 || !number) return 1;
     wprintf(L"Filesystem (ext2, ext3, ext4): ");
     if (wscanf(L"%15s", fs) != 1) return 1;
+    /* wscanf leaves the Enter key newline pending. Consume the rest of this line
+       so do_format() can wait for a fresh FORMAT confirmation with fgetws(). */
+    { int ch; while ((ch = getwchar()) != L'\\n' && ch != WEOF) { } }
     type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
     if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
     return do_format(disk, number, type, "", 0);
