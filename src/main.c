@@ -877,6 +877,75 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
+/* Register a machine-wide static cascading menu using the documented
+   SubCommands + CommandStore layout. The parent default value is left unset. */
+static int explorer_menu(int install, const wchar_t *exe)
+{
+    static const wchar_t *verbs[] = {
+        L"ExtWindows.Version",
+        L"ExtWindows.Format",
+        L"ExtWindows.Unmount"
+    };
+    const wchar_t *parent = L"Software\\Classes\\Drive\\shell\\ExtWindows";
+    const wchar_t *store = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
+    HKEY key;
+    LONG r;
+    wchar_t path[512], command[MAX_PATH + 80];
+    int i;
+
+    if (!install) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, parent);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, parent);
+        for (i = 0; i < (int)(sizeof verbs / sizeof verbs[0]); i++) {
+            _snwprintf(path, 511, L"%ls\\%ls", store, verbs[i]);
+            path[511] = 0;
+            RegDeleteTreeW(HKEY_LOCAL_MACHINE, path);
+        }
+        /* Remove entries from the earlier ExtendedSubCommandsKey experiment too. */
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindows");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+        return 0;
+    }
+
+    /* Remove stale registrations before writing a fresh, deterministic layout. */
+    explorer_menu(0, NULL);
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, parent, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows",
+                       sizeof(L"ExtWindows"));
+    if (r == ERROR_SUCCESS)
+        r = RegSetValueExW(key, L"SubCommands", 0, REG_SZ,
+                           (const BYTE *)L"ExtWindows.Version",
+                           sizeof(L"ExtWindows.Version"));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return 1;
+
+    /* Version is deliberately the only first-pass item: it tests the submenu
+       registration independently of format and unmount command behaviour. */
+    _snwprintf(path, 511, L"%ls\\ExtWindows.Version", store);
+    path[511] = 0;
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"Version", sizeof(L"Version"));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return 1;
+
+    wcscat(path, L"\\command");
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" version", exe);
+    command[MAX_PATH + 79] = 0;
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
+                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return 1;
+
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    return 0;
+}
+
 static void WINAPI service_main(DWORD argc, LPWSTR *argv)
 {
     static const GUID disk_class = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
@@ -1079,9 +1148,12 @@ static int setup(int install, const wchar_t *reader)
                                       NULL, NULL, NULL, NULL, NULL, NULL)
             && StartServiceW(s, 0, NULL)) rc = 0;
         else logline(L"could not configure or start the ExtWindows service");
-        /* Add the installed executable directory to PATH independently of service startup. */
+        /* Register the menu and PATH independently, even if service startup fails. */
+        if (explorer_menu(1, exe)) { logline(L"could not register the Explorer context menu"); rc = 1; }
         if (update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
-    } else if (s && DeleteService(s)) {
+    } else {
+        if (s && !DeleteService(s)) goto done;
+        explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
         rc = 0;
