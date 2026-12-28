@@ -613,9 +613,10 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 {
     HANDLE logon = NULL, restricted = NULL;
     PSID local_sid = NULL, low_sid = NULL;
-    BYTE sidbuf[SECURITY_MAX_SID_SIZE];
-    DWORD sidlen = sizeof sidbuf;
-    SID_AND_ATTRIBUTES restrict_sid;
+    BYTE sidbuf[SECURITY_MAX_SID_SIZE], usersbuf[SECURITY_MAX_SID_SIZE];
+    BYTE authbuf[SECURITY_MAX_SID_SIZE];
+    DWORD sidlen = sizeof sidbuf, userslen = sizeof usersbuf, authlen = sizeof authbuf;
+    SID_AND_ATTRIBUTES restrict_sids[3];
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
     STARTUPINFOW si;
@@ -657,8 +658,18 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
                     LOGON32_PROVIDER_DEFAULT, &logon)) goto fail;
     restrict_sid.Sid = local_sid;
     restrict_sid.Attributes = 0;
-    if (!CreateRestrictedToken(logon, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
-                               1, &restrict_sid, &restricted)) goto fail;
+    /* Keep read access to normal Windows binaries and libraries while
+       requiring both the LocalService and ordinary-user ACL checks. */
+    restrict_sids[0].Sid = local_sid;
+    restrict_sids[0].Attributes = 0;
+    restrict_sids[1].Sid = (PSID)usersbuf;
+    restrict_sids[1].Attributes = 0;
+    restrict_sids[2].Sid = (PSID)authbuf;
+    restrict_sids[2].Attributes = 0;
+    if (!CreateWellKnownSid(WinBuiltinUsersSid, NULL, restrict_sids[1].Sid, &userslen)
+        || !CreateWellKnownSid(WinAuthenticatedUserSid, NULL, restrict_sids[2].Sid, &authlen)
+        || !CreateRestrictedToken(logon, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
+                                  3, restrict_sids, &restricted)) goto fail;
     {
         TOKEN_MANDATORY_LABEL integrity;
         DWORD integrity_size;
@@ -834,6 +845,7 @@ int efs_remote_locked(efs_remote *r, const efs_node *node, int *locked)
 int efs_remote_read(efs_remote *r, uint32_t ino, uint64_t off, void *buf, uint32_t len, uint32_t *done)
 {
     uint32_t total = 0;
+    if (!done || (len && !buf) || (uint64_t)len > UINT64_MAX - off) return EFS_IO;
     while (total < len) {
         ew_read_request q;
         BYTE *p = NULL; DWORD n = 0; int rc;
@@ -858,6 +870,7 @@ int efs_remote_read(efs_remote *r, uint32_t ino, uint64_t off, void *buf, uint32
 int efs_remote_write(efs_remote *r, uint32_t ino, uint64_t off, const void *buf, uint32_t len)
 {
     uint32_t done = 0;
+    if ((len && !buf) || (uint64_t)len > UINT64_MAX - off) return EFS_IO;
     while (done < len) {
         ew_write_request q;
         BYTE *in, *p = NULL; DWORD n = 0; int rc;
