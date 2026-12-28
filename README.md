@@ -27,8 +27,7 @@ ExtWindows.exe mount C:\test\linux.img X:
 ## Install
 
 Run `install.cmd` as an administrator. The installer registers the ExtWindows service
-and adds a machine-wide **ExtWindows** Explorer submenu to drive context menus, with **Version**, **Format...**,
-and **Unmount** commands. The service automatically
+and adds the installed executable directory to the system PATH. The service automatically
 mounts detected ext partitions using the first available drive letter from `L:` onward.
 
 ```console
@@ -36,9 +35,9 @@ ExtWindows.exe install [--current-user] [--read-only]
 ExtWindows.exe uninstall
 ```
 
-By default all interactive users can access the mounted drives, and the Explorer menu is
-registered machine-wide. Use `--current-user` to restrict the mounted-drive ACL to the
-installing account. The older `--all-users` option remains accepted.
+By default all interactive users can access the mounted drives. Use `--current-user` to
+restrict the mounted-drive ACL to the installing account. The `--all-users` option is
+also accepted explicitly.
 
 The executable's Windows version information identifies `guidodehek` as its company.
 This metadata is not a digital signature; Windows UAC will continue to show an unknown
@@ -52,8 +51,7 @@ Windows refuses to remove or restore the mount point, the event is written to th
 
 ## Unmount
 
-Right-click an ExtWindows ext4 drive in Explorer and choose **Unmount with ExtWindows**.
-You can also use:
+Use the command line to unmount a drive:
 
 ```console
 ExtWindows.exe unmount L:
@@ -75,9 +73,8 @@ ExtWindows.exe list
 ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label] [-y]
 ```
 
-You must type `FORMAT` to confirm unless you explicitly pass `-y`. The Explorer
-**ExtWindows > Format...** action opens an elevated interactive partition selector.
-Only partitions of Linux type are accepted. Format progress reports the elapsed time
+You must type `FORMAT` to confirm unless you explicitly pass `-y`. The interactive formatter opens an elevated partition selector. Only partitions of Linux
+type are accepted. Format progress reports the elapsed time
 spent in each filesystem-creation phase, which helps identify slow stages. To give
 an empty partition that type, use `diskpart` as administrator:
 
