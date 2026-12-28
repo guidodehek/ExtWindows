@@ -30,7 +30,7 @@ if [ ! -f "$W/lib/libext2fs.a" ] || [ ! -f "$W/lib/libcom_err.a" ]; then
     set -eu
     cd "$W"
     echo "+ $E2SRC/configure --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag"
-    "$E2SRC/configure" --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag
+    # e2fsprogs uses #warning in a host-side type probe when generic types are expected\n    # during cross-compilation. Do not emit those informational probe warnings.\n    BUILD_CC="${BUILD_CC:-gcc} -Wno-cpp" PKG_CONFIG=false \\\n      "$E2SRC/configure" --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag
     echo "+ make -C util subst"
     make -C util subst ${V:+V=$V}
     echo "+ make -C lib/et"
@@ -47,9 +47,9 @@ mkdir -p dist
 echo "+ windres src/version.rc -> $W/extwindows-version.o"
 ${WINDRES:-windres} src/version.rc -O coff -o "$W/extwindows-version.o"
 echo "+ ${CC:-x86_64-w64-mingw32-gcc} -> dist/ExtWindows.exe"
-${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \
+${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -Werror -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \
   -D_WIN32_WINNT=0x0A00 \
-  -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs_worker.c src/efs.c src/jnl.c src/ext.c \
+  -isystem third_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs_worker.c src/efs.c src/jnl.c src/ext.c \
   "$W/extwindows-version.o" "$W/lib/libext2fs.a" "$W/lib/libcom_err.a" -ladvapi32 -lshell32 -lole32 -luuid -luser32 -lws2_32 -lpthread
 
 cp install.cmd uninstall.cmd dist/
