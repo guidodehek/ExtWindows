@@ -1,16 +1,16 @@
 #!/bin/sh
 # Cross-build with mingw-w64. Needs e2fsprogs 1.47.2: E2SRC=<source> sh build.sh
 #
-# Fixes vs. the previous version:
-#   1. Tool output is streamed, not thrown away — the old redirects turned the
-#      ar.exe failure into an undiagnosable bare "exit code 2".
-#   2. All build steps are chained with && (the old "; make -C lib/et" kept
-#      running even after a configure/util failure).
-#   3. Temp dirs pinned to /tmp: MSYS2 binutils >= 2.47 ar.exe has been seen
-#      dying with "ar.exe: stdout: Invalid argument" when its temporary files
-#      land on the CI workspace mount.
-#   4. Verifies both libraries exist before linking; pass V=1 for full command
-#      lines if you need to debug further.
+# Notes:
+#   - Builds only util/subst, not the whole util directory: under MSYS2,
+#     configure treats host == build, so `make -C util` would also try to
+#     build util/symlinks (POSIX readlink/symlink), which cannot compile
+#     with mingw-w64 headers. The library build only needs subst.
+#   - Tool output is streamed, not thrown away.
+#   - Temp dirs pinned to /tmp: MSYS2 binutils >= 2.47 ar.exe has been seen
+#     dying with "ar.exe: stdout: Invalid argument" when its temporary files
+#     land on the CI workspace mount.
+#   - Pass V=1 for full command lines when debugging.
 set -eu
 cd "$(dirname "$0")"
 : "${E2SRC:?set E2SRC to an e2fsprogs 1.47.2 source tree}"
@@ -27,8 +27,8 @@ if [ ! -f "$W/lib/libext2fs.a" ] || [ ! -f "$W/lib/libcom_err.a" ]; then
     cd "$W"
     echo "+ $E2SRC/configure --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag"
     "$E2SRC/configure" --host=x86_64-w64-mingw32 --disable-nls --disable-fuse2fs --disable-defrag
-    echo "+ make -C util"
-    make -C util ${V:+V=$V}
+    echo "+ make -C util subst"
+    make -C util subst ${V:+V=$V}
     echo "+ make -C lib/et"
     make -C lib/et ${V:+V=$V}
     echo "+ make -C lib/ext2fs libext2fs.a"
