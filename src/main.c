@@ -1139,7 +1139,7 @@ static int setup(int install, const wchar_t *reader)
                                       NULL, NULL, NULL, NULL, NULL, NULL)
             && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
         /* PATH is independent of service/menu registration; don't skip it if either fails. */
-        if (update_path(1, dir)) logline(L"could not add %ls to the system PATH (error %lu)", dir, GetLastError());
+        if (update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
     } else if (s && DeleteService(s)) {
         explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
