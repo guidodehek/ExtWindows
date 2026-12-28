@@ -77,14 +77,47 @@ static void logline(const wchar_t *fmt, ...)
 #define MAX_LOCKS 8
 typedef struct { HANDLE h; uint32_t sector; uint64_t base, len; } source;
 
-/* All transfers are whole sectors; partial writes read the edges first. len 0 = unbounded (images, scanning). */
+/* Raw disk handles are opened for overlapped I/O. Every worker request is
+ * partition-relative; even sector-rounded read/modify/write spans are kept
+ * inside that partition, not just the logical byte range supplied by EFS. */
+static int raw_transfer(HANDLE h, uint64_t off, void *buf, DWORD len, int write)
+{
+    OVERLAPPED ov;
+    HANDLE event;
+    DWORD got = 0, error;
+    BOOL ok;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)off;
+    ov.OffsetHigh = (DWORD)(off >> 32);
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event) return -1;
+    ov.hEvent = event;
+    ok = write ? WriteFile(h, buf, len, &got, &ov) : ReadFile(h, buf, len, &got, &ov);
+    if (!ok) {
+        error = GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(event, 120000) != WAIT_OBJECT_0
+                || !GetOverlappedResult(h, &ov, &got, FALSE)) {
+                CancelIoEx(h, &ov);
+                CloseHandle(event);
+                return -1;
+            }
+        } else {
+            CloseHandle(event);
+            return -1;
+        }
+    }
+    CloseHandle(event);
+    return got == len ? 0 : -1;
+}
+
 static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
 {
-    uint64_t abs, first, end;
+    uint64_t abs, first, end, partition_end;
     uint8_t *tmp;
-    OVERLAPPED ov = {0};
-    DWORD got = 0, span;
+    DWORD span;
     int ok = 1;
+    if (!len) return 0;
     if (!s->sector || (s->len && (off > s->len || len > s->len - off))) return -1;
     if (write && !s->len) return -1;
     if (off > UINT64_MAX - s->base) return -1;
@@ -92,16 +125,19 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     if (len > UINT64_MAX - abs || abs + len > UINT64_MAX - (s->sector - 1)) return -1;
     first = abs - abs % s->sector;
     end = (abs + len + s->sector - 1) / s->sector * s->sector;
+    if (s->len) {
+        if (s->base > UINT64_MAX - s->len) return -1;
+        partition_end = s->base + s->len;
+        if (first < s->base || end > partition_end) return -1;
+    }
+    if (end < first || end - first > 0x7fffffffU) return -1;
     span = (DWORD)(end - first);
-    if (!(tmp = VirtualAlloc(NULL, span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
-    ov.Offset = (DWORD)first; ov.OffsetHigh = (DWORD)(first >> 32);
+    if (!(tmp = (uint8_t *)VirtualAlloc(NULL, span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
     if (!write || first != abs || end != abs + len)
-        ok = ReadFile(s->h, tmp, span, &got, &ov) && got >= abs - first + len;
+        ok = !raw_transfer(s->h, first, tmp, span, 0);
     if (ok && write) {
         memcpy(tmp + (abs - first), buf, len);
-        memset(&ov, 0, sizeof ov);
-        ov.Offset = (DWORD)first; ov.OffsetHigh = (DWORD)(first >> 32);
-        ok = WriteFile(s->h, tmp, span, &got, &ov) && got == span;
+        ok = !raw_transfer(s->h, first, tmp, span, 1);
     } else if (ok) memcpy(buf, tmp + (abs - first), len);
     VirtualFree(tmp, 0, MEM_RELEASE);
     return ok ? 0 : -1;
@@ -764,7 +800,7 @@ static HANDLE open_disk(int disk, int write, uint32_t *sector)
     HANDLE h;
     _snwprintf(path, 64, L"\\\\.\\PhysicalDrive%d", disk);
     h = CreateFileW(path, write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     *sector = 512;
     if (h != INVALID_HANDLE_VALUE
         && DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got, NULL)
