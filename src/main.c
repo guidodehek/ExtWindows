@@ -877,26 +877,30 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
-static int menu_store_item(const wchar_t *name, const wchar_t *label,
-                           const wchar_t *exe, const wchar_t *args)
+static int menu_subcommand(const wchar_t *root, const wchar_t *name,
+                           const wchar_t *label, const wchar_t *exe, const wchar_t *args)
 {
     HKEY key;
-    wchar_t path[256], command[MAX_PATH + 80];
+    wchar_t path[512], command[MAX_PATH + 80];
     LONG r;
-    _snwprintf(path, 255, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\%ls", name);
-    path[255] = 0;
+    _snwprintf(path, 511, L"%ls\\ExtendedSubCommandsKey\\Shell\\%ls", root, name);
+    path[511] = 0;
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)label,
+                       (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
-    wcscpy(path + wcslen(path), L"\\command");
+    if (r != ERROR_SUCCESS) return 1;
+
+    wcscat(path, L"\\command");
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     _snwprintf(command, MAX_PATH + 79, L"\"%ls\" %ls", exe, args);
     command[MAX_PATH + 79] = 0;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
+                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
-    return 0;
+    return r == ERROR_SUCCESS ? 0 : 1;
 }
 
 static int explorer_menu(int install, const wchar_t *exe)
@@ -905,33 +909,41 @@ static int explorer_menu(int install, const wchar_t *exe)
     HKEY key;
     LONG r;
     if (!install) {
-        RegDeleteTreeW(HKEY_CURRENT_USER, root); /* remove registrations from older per-user installs */
+        RegDeleteTreeW(HKEY_CURRENT_USER, root); /* remove registrations from earlier per-user installs */
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, root);
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Format");
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Unmount");
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
         return 0;
     }
+
+    /* Remove previous per-user and CommandStore registrations before installing the
+       documented ExtendedSubCommandsKey layout machine-wide. */
+    RegDeleteTreeW(HKEY_CURRENT_USER, root);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, root);
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
-    /* Register machine-wide: elevated installation may use a different account from Explorer. */
-    RegDeleteTreeW(HKEY_CURRENT_USER, root);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Format");
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Unmount");
+
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
-    RegSetValueExW(key, L"SubCommands", 0, REG_SZ,
-                   (const BYTE *)L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount",
-                   sizeof(L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount"));
-    RegSetValueExW(key, L"AppliesTo", 0, REG_SZ,
-                   (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"",
-                   sizeof(L"System.Volume.FileSystem:=\"ext4\""));
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
     RegCloseKey(key);
-    if (menu_store_item(L"ExtWindows.Version", L"Version", exe, L"version")
-        || menu_store_item(L"ExtWindows.Format", L"Format...", exe, L"format")
-        || menu_store_item(L"ExtWindows.Unmount", L"Unmount", exe, L"unmount \"%1\""))
+    if (r != ERROR_SUCCESS) return 1;
+
+    /* Use the nested-key form instead of CommandStore/SubCommands, and do not
+       apply a shell-property filter: Explorer versions differ in their volume
+       property reporting for WinFsp-mounted drives. */
+    if (menu_subcommand(root, L"Version", L"Version", exe, L"version")
+        || menu_subcommand(root, L"Format", L"Format...", exe, L"format")
+        || menu_subcommand(root, L"Unmount", L"Unmount", exe, L"unmount \"%1\""))
         return 1;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 0;
@@ -1137,8 +1149,10 @@ static int setup(int install, const wchar_t *reader)
         /* an existing service keeps its old command line unless we update it */
         if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,
                                       NULL, NULL, NULL, NULL, NULL, NULL)
-            && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
-        /* PATH is independent of service/menu registration; don't skip it if either fails. */
+            && StartServiceW(s, 0, NULL)) rc = 0;
+        else logline(L"could not configure or start the ExtWindows service");
+        /* Register the menu and PATH independently, even if service startup fails. */
+        if (explorer_menu(1, exe)) { logline(L"could not register the Explorer context menu"); rc = 1; }
         if (update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
     } else if (s && DeleteService(s)) {
         explorer_menu(0, exe);
@@ -1166,10 +1180,15 @@ static int run(int argc, wchar_t **argv)
     if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"install")) {
         /* the user is captured before elevation, which may switch to another account */
         wchar_t sid[200];
-        const wchar_t *who = sid;
-        if (argc == 3 && !wcscmp(argv[2], L"--all-users")) who = L"*";
-        else if (argc == 3) who = argv[2];
-        else if (my_sid(sid, 200)) return 1;
+        const wchar_t *who = L"*"; /* all interactive users is the default */
+        if (argc == 3 && !wcscmp(argv[2], L"--current-user")) {
+            if (my_sid(sid, 200)) return 1;
+            who = sid;
+        } else if (argc == 3 && !wcscmp(argv[2], L"--all-users")) {
+            who = L"*";
+        } else if (argc == 3) {
+            who = argv[2]; /* also accept an explicit reader SID */
+        }
         if (!valid_reader(who)) return 1;
         return setup(1, who);
     }
@@ -1205,7 +1224,7 @@ static int run(int argc, wchar_t **argv)
     wprintf(L"ExtWindows %hs - ext2/3/4 drive letters\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
-            L"  ExtWindows install [--all-users] [--read-only]\n  ExtWindows uninstall\n"
+            L"  ExtWindows install [--current-user] [--read-only]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
             L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
             L"  ExtWindows create-image <file> <megabytes>\n"
