@@ -1,0 +1,624 @@
+[1mdiff --git a/README.md b/README.md[m
+[1mindex 2c556d8..ce14f04 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -1,52 +1,73 @@[m
+[31m-# ext4mount[m
+[32m+[m[32m# ExtWindows[m
+ [m
+[31m-Ext2/ext3/ext4 partitions as drive letters.[m
+[32m+[m[32mMount ext2/ext3/ext4 partitions in Windows Explorer as drive letters, using WinFsp[m
+[32m+[m[32mand libext2fs.[m
+ [m
+[31m-> **Warning:** Writing and formatting have **NOT** been tested on Windows.[m
+[31m-> Back up anything you care about, and try it on an image or a spare USB stick first.[m
+[32m+[m[32m> **Warning:** Writing and formatting have **not** been tested on every device.[m
+[32m+[m[32m> Back up anything important and test with a disk image or spare USB device first.[m
+ [m
+ ## Requirements[m
+ [m
+ - 64-bit Windows 10 or 11[m
+ - [WinFsp](https://winfsp.dev) installed first[m
+ [m
+[31m-## Try it on an image first[m
+[32m+[m[32mThe source archive does not contain a prebuilt executable. Build `dist\ExtWindows.exe`[m
+[32m+[m[32mwith the instructions in [Source and licence](#source-and-licence), then run the scripts[m
+[32m+[m[32mfrom the `dist` directory.[m
+ [m
+[31m-No installation, no administrator rights:[m
+[32m+[m[32m## Try it on an image first[m
+ [m
+ ```console[m
+[31m-ext4mount.exe create-image C:\test\linux.img 512[m
+[31m-ext4mount.exe mount C:\test\linux.img X:[m
+[32m+[m[32mExtWindows.exe create-image C:\test\linux.img 512[m
+[32m+[m[32mExtWindows.exe mount C:\test\linux.img X:[m
+ ```[m
+ [m
+ ## Install[m
+ [m
+[31m-Run `install.cmd` (asks for administrator rights once). This also upgrades 0.1 and 0.2.[m
+[31m-Each ext partition appears as a drive from `L:` onward. Copying, editing and deleting[m
+[31m-then need no admin rights.[m
+[31m-[m
+[31m-Options:[m
+[32m+[m[32mRun `install.cmd` as an administrator. The installer registers the ExtWindows service[m
+[32m+[m[32mand adds an Explorer context-menu command for ext4 drives. The service automatically[m
+[32m+[m[32mmounts detected ext partitions using the first available drive letter from `L:` onward.[m
+ [m
+ ```console[m
+[31m-ext4mount.exe install [--read-only] [--all-users][m
+[32m+[m[32mExtWindows.exe install [--all-users] [--read-only][m
+[32m+[m[32mExtWindows.exe uninstall[m
+ ```[m
+ [m
+[31m-By default only the installing account can use the drives.[m
+[32m+[m[32mBy default only the installing account can use the mounted drives. `--all-users`[m
+[32m+[m[32mallows interactive users to access the drives. The Explorer menu is registered for[m
+[32m+[m[32mthe installing account.[m
+[32m+[m
+[32m+[m[32mWhen ExtWindows mounts a partition that Windows has exposed as a raw drive letter[m
+[32m+[m[32m(for example `D:`), it attempts to remove that raw drive-letter mount point while the[m
+[32m+[m[32mExtWindows mount is active. The underlying volume/device is not deleted. The original[m
+[32m+[m[32mdrive-letter mount point is restored when the ExtWindows volume is unmounted. If[m
+[32m+[m[32mWindows refuses to remove or restore the mount point, the event is written to the log.[m
+[32m+[m
+[32m+[m[32m## Unmount[m
+[32m+[m
+[32m+[m[32mRight-click an ExtWindows ext4 drive in Explorer and choose **Unmount with ExtWindows**.[m
+[32m+[m[32mYou can also use:[m
+[32m+[m
+[32m+[m[32m```console[m
+[32m+[m[32mExtWindows.exe unmount L:[m
+[32m+[m[32m```[m
+ [m
+[31m-Recommended: turn off Windows Fast Startup (Control Panel → Power Options →[m
+[31m-"Choose what the power buttons do"), and do not hibernate Windows before booting Linux.[m
+[32m+[m[32mUnmount performs a final filesystem sync before stopping the WinFsp dispatcher. It refuses[m
+[32m+[m[32mthe request while ExtWindows still has open file or directory handles; close files and[m
+[32m+[m[32mExplorer windows using the drive, then try again. The raw Windows drive letter, if one[m
+[32m+[m[32mwas hidden, is restored after unmount.[m
+ [m
+[31m-## Format[m
+[32m+[m[32m## Formatting and inspection[m
+ [m
+[31m-Always asks for administrator rights.[m
+[32m+[m[32mThese commands require an administrator:[m
+ [m
+ ```console[m
+[31m-ext4mount.exe list[m
+[31m-ext4mount.exe format <disk> <partition> <ext2|ext3|ext4> [label][m
+[32m+[m[32mExtWindows.exe list[m
+[32m+[m[32mExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label][m
+ ```[m
+ [m
+[31m-You must type `FORMAT` to confirm. Only partitions of Linux type are accepted.[m
+[31m-To give an empty partition that type, in an administrator `diskpart`:[m
+[32m+[m[32mYou must type `FORMAT` to confirm. Only partitions of Linux type are accepted. To give[m
+[32m+[m[32man empty partition that type, use `diskpart` as administrator:[m
+ [m
+ ```text[m
+ list disk / select disk N / list partition / select partition M[m
+[36m@@ -59,13 +80,13 @@[m [mMBR disks: set id=83[m
+ ## Journaling[m
+ [m
+ On ext3 and ext4 every change, file contents included, is written to the volume's[m
+[31m-journal first. Changes are saved every few seconds and when a program flushes.[m
+[31m-After a crash or power cut, the next mount (in Windows or Linux) completes or discards[m
+[31m-the interrupted save. The last few seconds of work can be lost, but the file system[m
+[31m-stays consistent. A large copy that was interrupted can leave a partial file.[m
+[32m+[m[32mjournal first. Changes are saved every few seconds and when a program flushes. After a[m
+[32m+[m[32mcrash or power cut, the next mount (in Windows or Linux) completes or discards the[m
+[32m+[m[32minterrupted save. The last few seconds of work can be lost, but the filesystem stays[m
+[32m+[m[32mconsistent. A large copy that was interrupted can leave a partial file.[m
+ [m
+[31m-This needs a drive that honours cache flushes; some USB sticks do not.[m
+[31m-Writing data twice makes it slower.[m
+[32m+[m[32mThis needs a drive that honours cache flushes; some USB sticks do not. Writing data[m
+[32m+[m[32mtwice makes it slower.[m
+ [m
+ ext2 has no journal: after a crash, run `e2fsck -f` from Linux.[m
+ [m
+[36m@@ -74,7 +95,8 @@[m [mext2 has no journal: after a crash, run `e2fsck -f` from Linux.[m
+ - Linux was not shut down cleanly or is hibernated[m
+ - The volume needs a check[m
+ - The journal uses `fast_commit` or is external[m
+[31m-- The file system uses `inline_data`, `bigalloc`, `casefold`, encryption, quota, `verity` or `mmp`[m
+[32m+[m[32m- The filesystem uses `inline_data`, `bigalloc`, `casefold`, encryption, quota,[m
+[32m+[m[32m  `verity` or `mmp`[m
+ [m
+ Boot Linux, shut it down properly, or run `e2fsck`.[m
+ [m
+[36m@@ -85,7 +107,7 @@[m [mBoot Linux, shut it down properly, or run `e2fsck`.[m
+ - New files get the owner of the folder they are in (mode 644, folders 755).[m
+ - Linux permissions are not enforced for the Windows user.[m
+ - No LVM, Linux RAID or LUKS.[m
+[31m-- Log: `C:\Program Files\Ext4Mount\ext4mount.log`[m
+[32m+[m[32m- Log: `C:\Program Files\ExtWindows\ExtWindows.log`[m
+ [m
+ ## Uninstall[m
+ [m
+[1mdiff --git a/build.sh b/build.sh[m
+[1mindex ca6bd2e..5b7986d 100644[m
+[1m--- a/build.sh[m
+[1m+++ b/build.sh[m
+[36m@@ -11,6 +11,6 @@[m [mif [ ! -f "$W/lib/libext2fs.a" ]; then[m
+ fi[m
+ mkdir -p dist[m
+ ${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \[m
+[31m-  -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ext4mount.exe src/main.c src/efs.c src/jnl.c src/ext.c \[m
+[32m+[m[32m  -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs.c src/jnl.c src/ext.c \[m
+   "$W/lib/libext2fs.a" "$W/lib/libcom_err.a" -ladvapi32 -lshell32 -lole32 -luuid -luser32 -lws2_32 -lpthread[m
+ cp install.cmd uninstall.cmd dist/[m
+[1mdiff --git a/install.cmd b/install.cmd[m
+[1mindex 0819adf..d29666a 100644[m
+[1m--- a/install.cmd[m
+[1m+++ b/install.cmd[m
+[36m@@ -1,3 +1,3 @@[m
+[31m-@echo off[m
+[31m-"%~dp0ext4mount.exe" install[m
+[31m-pause[m
+[32m+[m[32m@echo off[m
+[32m+[m[32m"%~dp0ExtWindows.exe" install[m
+[32m+[m[32mpause[m
+[1mdiff --git a/src/format.inc b/src/format.inc[m
+[1mindex 2e8e359..12b7135 100644[m
+[1m--- a/src/format.inc[m
+[1m+++ b/src/format.inc[m
+[36m@@ -101,7 +101,7 @@[m [mstatic int do_format(int disk, DWORD number, int type, const char *label)[m
+         wprintf(L"Cancelled.\n");[m
+         goto out;[m
+     }[m
+[31m-    if ((was_running = service_control(0)) < 0) { wprintf(L"Could not stop the Ext4Mount service.\n"); goto out; }[m
+[32m+[m[32m    if ((was_running = service_control(0)) < 0) { wprintf(L"Could not stop the ExtWindows service.\n"); goto out; }[m
+     nlocks = lock_volumes(disk, s.base, s.len, locks);[m
+     if (nlocks < 0) { nlocks = 0; wprintf(L"The partition is in use. Close programs using it.\n"); }[m
+     else {[m
+[1mdiff --git a/src/main.c b/src/main.c[m
+[1mindex 814274a..b7720a1 100644[m
+[1m--- a/src/main.c[m
+[1m+++ b/src/main.c[m
+[36m@@ -1,4 +1,4 @@[m
+[31m-/* ext4mount - shows ext2/3/4 partitions as read-only drive letters through WinFsp.[m
+[32m+[m[32m/* ExtWindows - exposes ext2/3/4 partitions as Windows drive letters through WinFsp.[m
+    SPDX-License-Identifier: GPL-3.0-or-later[m
+    WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos[m
+    https://github.com/winfsp/winfsp */[m
+[36m@@ -20,7 +20,8 @@[m
+ #include "efs.h"[m
+ #include "ext.h"[m
+ [m
+[31m-#define SERVICE L"Ext4Mount"[m
+[32m+[m[32m#define SERVICE L"ExtWindows"[m
+[32m+[m[32m#define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"[m
+ #define MAX_MOUNTS 24[m
+ #define MAX_PARTS 64[m
+ [m
+[36m@@ -57,7 +58,7 @@[m [mstatic void logline(const wchar_t *fmt, ...)[m
+     vfwprintf(stderr, fmt, ap); fputwc(L'\n', stderr);[m
+     va_end(ap);[m
+     if (!n || n >= MAX_PATH - 16 || !(slash = wcsrchr(path, L'\\'))) return;[m
+[31m-    wcscpy(slash + 1, L"ext4mount.log");[m
+[32m+[m[32m    wcscpy(slash + 1, L"ExtWindows.log");[m
+     if (!(f = _wfopen(path, L"a, ccs=UTF-8"))) return;[m
+     GetLocalTime(&t);[m
+     fwprintf(f, L"%04u-%02u-%02u %02u:%02u:%02u ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);[m
+[36m@@ -147,7 +148,8 @@[m [mstatic int lock_volumes(int disk, uint64_t base, uint64_t len, HANDLE *held)[m
+ /* ---- one mounted volume ---- */[m
+ [m
+ typedef struct {[m
+[31m-    int used, seen, disk, nlocks;[m
+[32m+[m[32m    int used, seen, disk, nlocks, closing;[m
+[32m+[m[32m    volatile LONG open_handles;[m
+     uint64_t base;[m
+     uint8_t uuid[16];[m
+     source src;[m
+[36m@@ -157,6 +159,7 @@[m [mtypedef struct {[m
+     HANDLE locks[MAX_LOCKS];[m
+     FSP_FILE_SYSTEM *fsp;[m
+     wchar_t label[17], letter[3];[m
+[32m+[m[32m    wchar_t raw_letter[4], raw_volume[MAX_PATH];[m
+ } volume;[m
+ [m
+ static volume mounts[MAX_MOUNTS];[m
+[36m@@ -164,6 +167,57 @@[m [mstatic PSECURITY_DESCRIPTOR security[2];     /* read-only, writable */[m
+ static ULONG security_len[2];[m
+ static int allow_write = 1;[m
+ [m
+[32m+[m[32mstatic CRITICAL_SECTION mounts_guard;[m
+[32m+[m
+[32m+[m[32m/* Remove only the drive-letter mount point belonging to this exact partition.[m
+[32m+[m[32m   The volume GUID/device remains present and is restored when the WinFsp mount ends. */[m
+[32m+[m[32mstatic void hide_raw_drive(volume *m)[m
+[32m+[m[32m{[m
+[32m+[m[32m    wchar_t name[MAX_PATH], paths[1024];[m
+[32m+[m[32m    HANDLE find = FindFirstVolumeW(name, MAX_PATH), h;[m
+[32m+[m[32m    if (find == INVALID_HANDLE_VALUE) return;[m
+[32m+[m[32m    do {[m
+[32m+[m[32m        union { VOLUME_DISK_EXTENTS v; BYTE b[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]; } x;[m
+[32m+[m[32m        DWORD got = 0, chars = 0, i;[m
+[32m+[m[32m        size_t n = wcslen(name);[m
+[32m+[m[32m        int match = 0;[m
+[32m+[m[32m        if (n && name[n - 1] == L'\\') name[n - 1] = 0;[m
+[32m+[m[32m        h = CreateFileW(name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);[m
+[32m+[m[32m        if (h == INVALID_HANDLE_VALUE) continue;[m
+[32m+[m[32m        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &x, sizeof x, &got, NULL))[m
+[32m+[m[32m            for (i = 0; i < x.v.NumberOfDiskExtents; i++)[m
+[32m+[m[32m                if (x.v.Extents[i].DiskNumber == (DWORD)m->disk[m
+[32m+[m[32m                    && (uint64_t)x.v.Extents[i].StartingOffset.QuadPart == m->base[m
+[32m+[m[32m                    && (uint64_t)x.v.Extents[i].ExtentLength.QuadPart == m->src.len) match = 1;[m
+[32m+[m[32m        CloseHandle(h);[m
+[32m+[m[32m        if (!match) continue;[m
+[32m+[m[32m        wcscat(name, L"\\");[m
+[32m+[m[32m        if (!GetVolumePathNamesForVolumeNameW(name, paths, sizeof paths / sizeof paths[0], &chars)) continue;[m
+[32m+[m[32m        for (i = 0; i < chars && paths[i]; i += (DWORD)wcslen(paths + i) + 1) {[m
+[32m+[m[32m            if (wcslen(paths + i) == 3 && paths[i + 1] == L':' && paths[i + 2] == L'\\') {[m
+[32m+[m[32m                if (DeleteVolumeMountPointW(paths + i)) {[m
+[32m+[m[32m                    wcsncpy(m->raw_letter, paths + i, 3); m->raw_letter[3] = 0;[m
+[32m+[m[32m                    wcsncpy(m->raw_volume, name, MAX_PATH - 1); m->raw_volume[MAX_PATH - 1] = 0;[m
+[32m+[m[32m                    logline(L"temporarily removed raw partition mount %ls", m->raw_letter);[m
+[32m+[m[32m                    FindVolumeClose(find);[m
+[32m+[m[32m                    return;[m
+[32m+[m[32m                } else logline(L"could not hide raw partition mount %ls (error %lu)", paths + i, GetLastError());[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    } while (FindNextVolumeW(find, name, MAX_PATH));[m
+[32m+[m[32m    FindVolumeClose(find);[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic void restore_raw_drive(volume *m)[m
+[32m+[m[32m{[m
+[32m+[m[32m    if (m->raw_letter[0] && m->raw_volume[0]) {[m
+[32m+[m[32m        wchar_t path[4] = { m->raw_letter[0], L':', L'\\', 0 };[m
+[32m+[m[32m        if (!SetVolumeMountPointW(path, m->raw_volume))[m
+[32m+[m[32m            logline(L"could not restore raw partition mount %ls (error %lu)", path, GetLastError());[m
+[32m+[m[32m        else logline(L"restored raw partition mount %ls", path);[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[32m+[m
+ static UINT64 filetime(int64_t unix_time)[m
+ {[m
+     return unix_time < -11644473600LL ? 0 : (UINT64)(unix_time + 11644473600LL) * 10000000u;[m
+[36m@@ -273,8 +327,9 @@[m [mstatic NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32[m
+     int r;[m
+     (void)options; (void)access;[m
+     ENTER(m);[m
+[31m-    r = lookup(m, name, &n);[m
+[32m+[m[32m    r = m->closing ? EFS_DENIED : lookup(m, name, &n);[m
+     if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;[m
+[32m+[m[32m    if (!r) InterlockedIncrement(&m->open_handles);[m
+     LEAVE(m);[m
+     if (r) { free(h); return status(r); }[m
+     *ctx = h;[m
+[36m@@ -290,8 +345,9 @@[m [mstatic NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3[m
+     int r;[m
+     (void)access; (void)attr; (void)sd; (void)alloc;[m
+     ENTER(m);[m
+[31m-    r = efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);[m
+[32m+[m[32m    r = m->closing ? EFS_DENIED : efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);[m
+     if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;[m
+[32m+[m[32m    if (!r) InterlockedIncrement(&m->open_handles);[m
+     LEAVE(m);[m
+     if (r) { free(h); return status(r); }[m
+     *ctx = h;[m
+[36m@@ -325,7 +381,7 @@[m [mstatic VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)[m
+     LEAVE(m);[m
+ }[m
+ [m
+[31m-static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx) { (void)fs; free(ctx); }[m
+[32m+[m[32mstatic VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx) { if (ctx) InterlockedDecrement(&VOL(fs)->open_handles); free(ctx); }[m
+ [m
+ static NTSTATUS op_read(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG done)[m
+ {[m
+[36m@@ -486,9 +542,19 @@[m [mstatic FSP_FILE_SYSTEM_INTERFACE ops = {[m
+     .Rename = op_rename, .GetSecurity = op_security, .ReadDirectory = op_read_dir,[m
+ };[m
+ [m
+[31m-static void unmount(volume *m)[m
+[32m+[m[32mstatic int unmount(volume *m, int force)[m
+ {[m
+[31m-    if (!m->used) return;[m
+[32m+[m[32m    if (!m->used) return 0;[m
+[32m+[m[32m    ENTER(m);[m
+[32m+[m[32m    m->closing = 1;[m
+[32m+[m[32m    if (!force && m->open_handles) {[m
+[32m+[m[32m        m->closing = 0;[m
+[32m+[m[32m        LEAVE(m);[m
+[32m+[m[32m        logline(L"%ls: unmount refused because files or folders are still open", m->letter);[m
+[32m+[m[32m        return -1;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if (efs_sync(&m->v)) logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);[m
+[32m+[m[32m    LEAVE(m);[m
+     logline(L"unmounting %ls", m->letter);[m
+     p_FspFileSystemStopDispatcher(m->fsp);[m
+     p_FspFileSystemDelete(m->fsp);[m
+[36m@@ -502,8 +568,10 @@[m [mstatic void unmount(volume *m)[m
+     efs_close(&m->v);[m
+     while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);[m
+     CloseHandle(m->src.h);[m
+[32m+[m[32m    restore_raw_drive(m);[m
+     DeleteCriticalSection(&m->lock);[m
+     memset(m, 0, sizeof *m);[m
+[32m+[m[32m    return 0;[m
+ }[m
+ [m
+ /* Takes ownership of src.h on success. wanted is "X:" or NULL for the first free letter. */[m
+[36m@@ -523,6 +591,7 @@[m [mstatic int mount(const source *src, int disk, const wchar_t *wanted, int write)[m
+     m->src = *src; m->disk = disk; m->base = src->base;[m
+     m->dev.read = dev_read; m->dev.write = dev_write; m->dev.flush = dev_flush; m->dev.ctx = &m->src;[m
+     if (raw_read(&m->src, 1024, sb, sizeof sb)) return -1;[m
+[32m+[m[32m    if (disk >= 0) hide_raw_drive(m);[m
+     if (write && disk >= 0) {[m
+         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);[m
+         if (m->nlocks < 0) {[m
+[36m@@ -586,6 +655,7 @@[m [mfail:[m
+     DeleteCriticalSection(&m->lock);[m
+ unlock:[m
+     while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);[m
+[32m+[m[32m    restore_raw_drive(m);[m
+     return -1;[m
+ }[m
+ [m
+[36m@@ -643,7 +713,7 @@[m [mstatic void rescan(void)[m
+             if (have) {[m
+                 uint8_t probe[16];[m
+                 if (!raw_read(&have->src, 1024 + 0x68, probe, 16)) { have->seen = 1; continue; }[m
+[31m-                unmount(have);[m
+[32m+[m[32m                unmount(have, 1);[m
+             }[m
+             if (!DuplicateHandle(GetCurrentProcess(), whole.h, GetCurrentProcess(), &part.h, 0, FALSE,[m
+                                  DUPLICATE_SAME_ACCESS)) continue;[m
+[36m@@ -651,7 +721,7 @@[m [mstatic void rescan(void)[m
+         }[m
+         CloseHandle(whole.h);[m
+     }[m
+[31m-    for (i = 0; i < MAX_MOUNTS; i++) if (mounts[i].used && !mounts[i].seen) unmount(&mounts[i]);[m
+[32m+[m[32m    for (i = 0; i < MAX_MOUNTS; i++) if (mounts[i].used && !mounts[i].seen) unmount(&mounts[i], 1);[m
+ }[m
+ [m
+ /* The SID of the current process's user, as a string. */[m
+[36m@@ -735,18 +805,112 @@[m [mstatic DWORD WINAPI control(DWORD code, DWORD type, LPVOID data, LPVOID ctx)[m
+     return NO_ERROR;[m
+ }[m
+ [m
+[32m+[m
+[32m+[m[32mstatic DWORD WINAPI unmount_pipe_thread(LPVOID unused)[m
+[32m+[m[32m{[m
+[32m+[m[32m    PSECURITY_DESCRIPTOR sd = NULL;[m
+[32m+[m[32m    SECURITY_ATTRIBUTES sa;[m
+[32m+[m[32m    wchar_t sddl[512];[m
+[32m+[m[32m    const wchar_t *sid = service_reader && !wcscmp(service_reader, L"*") ? L"S-1-5-11" : service_reader;[m
+[32m+[m[32m    (void)unused;[m
+[32m+[m[32m    _snwprintf(sddl, 511, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%ls)", sid);[m
+[32m+[m[32m    sddl[511] = 0;[m
+[32m+[m[32m    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) return 1;[m
+[32m+[m[32m    sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;[m
+[32m+[m[32m    while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {[m
+[32m+[m[32m        HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX,[m
+[32m+[m[32m            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, 0, 16, 250, &sa);[m
+[32m+[m[32m        if (pipe == INVALID_HANDLE_VALUE) { Sleep(500); continue; }[m
+[32m+[m[32m        {[m
+[32m+[m[32m            BOOL connected = FALSE;[m
+[32m+[m[32m            for (;;) {[m
+[32m+[m[32m                DWORD error;[m
+[32m+[m[32m                if (ConnectNamedPipe(pipe, NULL)) { connected = TRUE; break; }[m
+[32m+[m[32m                error = GetLastError();[m
+[32m+[m[32m                if (error == ERROR_PIPE_CONNECTED) { connected = TRUE; break; }[m
+[32m+[m[32m                if (error != ERROR_PIPE_LISTENING || WaitForSingleObject(stop_event, 50) != WAIT_TIMEOUT) break;[m
+[32m+[m[32m            }[m
+[32m+[m[32m            if (connected) {[m
+[32m+[m[32m                wchar_t request[3] = {0}; DWORD got = 0, result = 1;[m
+[32m+[m[32m                while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA[m
+[32m+[m[32m                       && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }[m
+[32m+[m[32m                if (got == sizeof request && request[1] == L':' && request[0] >= L'A' && request[0] <= L'Z') {[m
+[32m+[m[32m                int i;[m
+[32m+[m[32m                EnterCriticalSection(&mounts_guard);[m
+[32m+[m[32m                for (i = 0; i < MAX_MOUNTS; i++)[m
+[32m+[m[32m                    if (mounts[i].used && mounts[i].letter[0] == request[0]) {[m
+[32m+[m[32m                        result = unmount(&mounts[i], 0) ? 2 : 0; break;[m
+[32m+[m[32m                    }[m
+[32m+[m[32m                LeaveCriticalSection(&mounts_guard);[m
+[32m+[m[32m            }[m
+[32m+[m[32m                { DWORD sent = 0; WriteFile(pipe, &result, sizeof result, &sent, NULL); }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m        DisconnectNamedPipe(pipe);[m
+[32m+[m[32m        CloseHandle(pipe);[m
+[32m+[m[32m    }[m
+[32m+[m[32m    LocalFree(sd);[m
+[32m+[m[32m    return 0;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic int request_unmount(const wchar_t *drive)[m
+[32m+[m[32m{[m
+[32m+[m[32m    HANDLE pipe;[m
+[32m+[m[32m    DWORD wrote = 0, got = 0, result = 1;[m
+[32m+[m[32m    wchar_t request[3];[m
+[32m+[m[32m    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))[m
+[32m+[m[32m        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;[m
+[32m+[m[32m    request[0] = drive[0]; request[1] = L':'; request[2] = 0;[m
+[32m+[m[32m    if (!WaitNamedPipeW(PIPE_NAME, 5000)) { wprintf(L"ExtWindows service is not available.\n"); return 1; }[m
+[32m+[m[32m    pipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);[m
+[32m+[m[32m    if (pipe == INVALID_HANDLE_VALUE) { wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1; }[m
+[32m+[m[32m    if (!WriteFile(pipe, request, sizeof request, &wrote, NULL) || wrote != sizeof request[m
+[32m+[m[32m        || !ReadFile(pipe, &result, sizeof result, &got, NULL) || got != sizeof result) {[m
+[32m+[m[32m        CloseHandle(pipe); return 1;[m
+[32m+[m[32m    }[m
+[32m+[m[32m    CloseHandle(pipe);[m
+[32m+[m[32m    if (result == 2) { wprintf(L"Close files and Explorer windows using %ls, then try again.\n", drive); return 1; }[m
+[32m+[m[32m    if (result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }[m
+[32m+[m[32m    wprintf(L"Unmounted %ls.\n", drive);[m
+[32m+[m[32m    return 0;[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mstatic int explorer_menu(int install, const wchar_t *exe)[m
+[32m+[m[32m{[m
+[32m+[m[32m    HKEY key;[m
+[32m+[m[32m    wchar_t command[MAX_PATH + 80];[m
+[32m+[m[32m    LONG r;[m
+[32m+[m[32m    const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount";[m
+[32m+[m[32m    if (!install) { RegDeleteTreeW(HKEY_CURRENT_USER, root); return 0; }[m
+[32m+[m[32m    r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);[m
+[32m+[m[32m    if (r != ERROR_SUCCESS) return 1;[m
+[32m+[m[32m    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Unmount with ExtWindows", sizeof(L"Unmount with ExtWindows"));[m
+[32m+[m[32m    RegSetValueExW(key, L"AppliesTo", 0, REG_SZ, (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"", sizeof(L"System.Volume.FileSystem:=\"ext4\""));[m
+[32m+[m[32m    RegCloseKey(key);[m
+[32m+[m[32m    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" unmount \"%%1\"", exe);[m
+[32m+[m[32m    command[MAX_PATH + 79] = 0;[m
+[32m+[m[32m    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount\\command",[m
+[32m+[m[32m                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);[m
+[32m+[m[32m    if (r != ERROR_SUCCESS) return 1;[m
+[32m+[m[32m    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));[m
+[32m+[m[32m    RegCloseKey(key);[m
+[32m+[m[32m    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);[m
+[32m+[m[32m    return 0;[m
+[32m+[m[32m}[m
+[32m+[m
+ static void WINAPI service_main(DWORD argc, LPWSTR *argv)[m
+ {[m
+     static const GUID disk_class = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};[m
+     DEV_BROADCAST_DEVICEINTERFACE_W filter = {0};[m
+[31m-    HANDLE wait[3];[m
+[31m-    HDEVNOTIFY notify;[m
+[32m+[m[32m    HANDLE wait[3], pipe_thread;[m
+[32m+[m[32m    HDEVNOTIFY notify = NULL;[m
+     int i;[m
+     (void)argc; (void)argv;[m
+ [m
+     status_handle = RegisterServiceCtrlHandlerExW(SERVICE, control, NULL);[m
+     if (!status_handle) return;[m
+     report(SERVICE_START_PENDING, 0);[m
+[32m+[m[32m    InitializeCriticalSection(&mounts_guard);[m
+     stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);[m
+     rescan_event = CreateEventW(NULL, FALSE, FALSE, NULL);[m
+     suspend_event = CreateEventW(NULL, FALSE, FALSE, NULL);[m
+[36m@@ -756,23 +920,30 @@[m [mstatic void WINAPI service_main(DWORD argc, LPWSTR *argv)[m
+     filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;[m
+     filter.dbcc_classguid = disk_class;[m
+     notify = RegisterDeviceNotificationW(status_handle, &filter, DEVICE_NOTIFY_SERVICE_HANDLE);[m
+[32m+[m[32m    pipe_thread = CreateThread(NULL, 0, unmount_pipe_thread, NULL, 0, NULL);[m
+     report(SERVICE_RUNNING, 0);[m
+[31m-    rescan();[m
+[32m+[m[32m    EnterCriticalSection(&mounts_guard); rescan(); LeaveCriticalSection(&mounts_guard);[m
+     wait[0] = stop_event; wait[1] = suspend_event; wait[2] = rescan_event;[m
+     for (;;) {[m
+         DWORD r = WaitForMultipleObjects(3, wait, FALSE, 5000);[m
+[31m-        if (r == WAIT_TIMEOUT) { sync_all(); continue; }[m
+[32m+[m[32m        if (r == WAIT_TIMEOUT) { EnterCriticalSection(&mounts_guard); sync_all(); LeaveCriticalSection(&mounts_guard); continue; }[m
+         if (r == WAIT_OBJECT_0 + 1) {[m
+[31m-            for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i]);[m
+[32m+[m[32m            EnterCriticalSection(&mounts_guard);[m
+[32m+[m[32m            for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i], 1);[m
+[32m+[m[32m            LeaveCriticalSection(&mounts_guard);[m
+             SetEvent(suspended_event);[m
+             continue;[m
+         }[m
+         if (r != WAIT_OBJECT_0 + 2) break;[m
+         if (WaitForSingleObject(stop_event, 2000) == WAIT_OBJECT_0) break;  /* let the disk settle */[m
+[31m-        if (!suspended) rescan();[m
+[32m+[m[32m        if (!suspended) { EnterCriticalSection(&mounts_guard); rescan(); LeaveCriticalSection(&mounts_guard); }[m
+     }[m
+     if (notify) UnregisterDeviceNotification(notify);[m
+[31m-    for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i]);[m
+[32m+[m[32m    EnterCriticalSection(&mounts_guard);[m
+[32m+[m[32m    for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i], 1);[m
+[32m+[m[32m    LeaveCriticalSection(&mounts_guard);[m
+[32m+[m[32m    if (pipe_thread) { WaitForSingleObject(pipe_thread, 2000); CloseHandle(pipe_thread); }[m
+[32m+[m[32m    DeleteCriticalSection(&mounts_guard);[m
+     report(SERVICE_STOPPED, 0);[m
+ }[m
+ [m
+[36m@@ -840,27 +1011,45 @@[m [mstatic int setup(int install, const wchar_t *reader)[m
+         return 1;[m
+     }[m
+     if (FAILED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &programs))) return 1;[m
+[31m-    _snwprintf(dir, MAX_PATH, L"%ls\\Ext4Mount", programs);[m
+[31m-    _snwprintf(exe, MAX_PATH, L"%ls\\ext4mount.exe", dir);[m
+[32m+[m[32m    _snwprintf(dir, MAX_PATH, L"%ls\\ExtWindows", programs);[m
+[32m+[m[32m    _snwprintf(exe, MAX_PATH, L"%ls\\ExtWindows.exe", dir);[m
+     _snwprintf(command, MAX_PATH + 255, L"\"%ls\" service %ls%ls", exe, install ? reader : L"*",[m
+                allow_write ? L"" : L" --read-only");[m
+     command[MAX_PATH + 255] = 0;[m
+     CoTaskMemFree(programs);[m
+ [m
+     if (!(scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS))) return 1;[m
+[32m+[m[32m    /* Retire the previous service identity during an install/upgrade. */[m
+[32m+[m[32m    if (install) {[m
+[32m+[m[32m        SC_HANDLE old = OpenServiceW(scm, L"Ext4Mount", SERVICE_ALL_ACCESS);[m
+[32m+[m[32m        if (old) {[m
+[32m+[m[32m            if (stop_service(old)) { CloseServiceHandle(old); CloseServiceHandle(scm); return 1; }[m
+[32m+[m[32m            DeleteService(old);[m
+[32m+[m[32m            CloseServiceHandle(old);[m
+[32m+[m[32m            {[m
+[32m+[m[32m                wchar_t oldexe[MAX_PATH], olddir[MAX_PATH];[m
+[32m+[m[32m                if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &programs))) {[m
+[32m+[m[32m                    _snwprintf(olddir, MAX_PATH, L"%ls\\Ext4Mount", programs);[m
+[32m+[m[32m                    _snwprintf(oldexe, MAX_PATH, L"%ls\\ext4mount.exe", olddir);[m
+[32m+[m[32m                    DeleteFileW(oldexe); RemoveDirectoryW(olddir); CoTaskMemFree(programs); programs = NULL;[m
+[32m+[m[32m                }[m
+[32m+[m[32m            }[m
+[32m+[m[32m        }[m
+[32m+[m[32m    }[m
+     s = OpenServiceW(scm, SERVICE, SERVICE_ALL_ACCESS);[m
+     if (s && stop_service(s)) goto done;[m
+     if (install) {[m
+         CreateDirectoryW(dir, NULL);[m
+         if (_wcsicmp(self, exe) && !CopyFileW(self, exe, FALSE)) goto done;[m
+[31m-        if (!s) s = CreateServiceW(scm, SERVICE, L"Ext4Mount (Linux partitions)", SERVICE_ALL_ACCESS,[m
+[32m+[m[32m        if (!s) s = CreateServiceW(scm, SERVICE, L"ExtWindows (Linux partitions)", SERVICE_ALL_ACCESS,[m
+                                    SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,[m
+                                    command, NULL, NULL, NULL, NULL, NULL);[m
+         /* an existing service keeps its old command line unless we update it */[m
+         if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,[m
+                                       NULL, NULL, NULL, NULL, NULL, NULL)[m
+[31m-            && StartServiceW(s, 0, NULL)) rc = 0;[m
+[32m+[m[32m            && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;[m
+     } else if (s && DeleteService(s)) {[m
+[32m+[m[32m        explorer_menu(0, exe);[m
+         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);[m
+         rc = 0;[m
+     }[m
+[36m@@ -892,6 +1081,7 @@[m [mstatic int run(int argc, wchar_t **argv)[m
+         return setup(1, who);[m
+     }[m
+     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");[m
+[32m+[m[32m    if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);[m
+     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);[m
+     if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);[m
+     if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));[m
+[36m@@ -908,17 +1098,17 @@[m [mstatic int run(int argc, wchar_t **argv)[m
+         if (!s.len || my_sid(sid, 200) || prepare(sid) || mount(&s, -1, argv[3], allow_write)) return 1;[m
+         wprintf(L"Mounted. Press Enter to unmount.\n");[m
+         getwchar();[m
+[31m-        unmount(&mounts[0]);[m
+[32m+[m[32m        unmount(&mounts[0], 1);[m
+         return 0;[m
+     }[m
+[31m-    wprintf(L"ext4mount 0.3 - ext2/3/4 drive letters\n"[m
+[32m+[m[32m    wprintf(L"ExtWindows 0.4 - ext2/3/4 drive letters\n"[m
+             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"[m
+             L"https://github.com/winfsp/winfsp\n\n"[m
+[31m-            L"  ext4mount install [--all-users] [--read-only]\n  ext4mount uninstall\n"[m
+[31m-            L"  ext4mount list                               (administrator)\n"[m
+[31m-            L"  ext4mount format <disk> <partition> <ext2|ext3|ext4> [label]   (administrator)\n"[m
+[31m-            L"  ext4mount create-image <file> <megabytes>\n"[m
+[31m-            L"  ext4mount mount <image> <X:> [--read-only]\n");[m
+[32m+[m[32m            L"  ExtWindows install [--all-users] [--read-only]\n  ExtWindows uninstall\n"[m
+[32m+[m[32m            L"  ExtWindows list                               (administrator)\n"[m
+[32m+[m[32m            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label]   (administrator)\n"[m
+[32m+[m[32m            L"  ExtWindows create-image <file> <megabytes>\n"[m
+[32m+[m[32m            L"  ExtWindows mount <image> <X:> [--read-only]\n  ExtWindows unmount <X:>\n");[m
+     return 1;[m
+ }[m
+ [m
+[1mdiff --git a/uninstall.cmd b/uninstall.cmd[m
+[1mindex 3fa6830..e98f68b 100644[m
+[1m--- a/uninstall.cmd[m
+[1m+++ b/uninstall.cmd[m
+[36m@@ -1,3 +1,3 @@[m
+[31m-@echo off[m
+[31m-"%~dp0ext4mount.exe" uninstall[m
+[31m-pause[m
+[32m+[m[32m@echo off[m
+[32m+[m[32m"%~dp0ExtWindows.exe" uninstall[m
+[32m+[m[32mpause[m

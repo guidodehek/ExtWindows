@@ -1,3 +1,3 @@
 @echo off
-"%~dp0ext4mount.exe" uninstall
+"%~dp0ExtWindows.exe" uninstall
 pause

@@ -1,3 +1,3 @@
 @echo off
-"%~dp0ext4mount.exe" install
+"%~dp0ExtWindows.exe" install
 pause
