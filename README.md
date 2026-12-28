@@ -50,6 +50,8 @@ You can also use:
 
 ```console
 ExtWindows.exe unmount L:
+ExtWindows.exe version
+ExtWindows.exe check-updates
 ```
 
 Unmount performs a final filesystem sync before stopping the WinFsp dispatcher. It refuses
@@ -104,8 +106,8 @@ Boot Linux, shut it down properly, or run `e2fsck`.
 
 - Stop the service (administrator) or shut down before unplugging a disk or changing partitions.
 - Files and folders reached through a Linux symlink are read-only. Deleting a link removes only the link.
-- New files get the owner of the folder they are in (mode 644, folders 755).
-- Linux permissions are not enforced for the Windows user.
+- New files and directories are created with Linux mode **0777**. Formatting sets the root directory and `lost+found` to **0777** as well. This grants read, write and execute to owner, group and others; execute is included because you requested the exact mode 777.
+- Linux mode bits are stored on disk, but Windows access is governed by the WinFsp security descriptor; POSIX mode 0777 does not bypass Windows account permissions.
 - No LVM, Linux RAID or LUKS.
 - Log: `C:\Program Files\ExtWindows\ExtWindows.log`
 
