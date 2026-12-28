@@ -873,6 +873,15 @@ static int linux_partition(const PARTITION_INFORMATION_EX *p)
         && IsEqualGUID(&p->Gpt.PartitionType, &linux_partition_guid);
 }
 
+/* The extended MBR entry is a container for logical partitions, not a
+ * separately addressable partition extent; overlap checks exempt this entry. */
+static int extended_partition(const PARTITION_INFORMATION_EX *p)
+{
+    return p->PartitionStyle == PARTITION_STYLE_MBR
+        && (p->Mbr.PartitionType == 0x05 || p->Mbr.PartitionType == 0x0F
+            || p->Mbr.PartitionType == 0x85);
+}
+
 static int scan_linux_partitions(HANDLE disk, uint64_t disk_len, ext_vol *out, int max)
 {
     const DWORD capacity = 256;
@@ -921,7 +930,8 @@ static int scan_linux_partitions(HANDLE disk, uint64_t disk_len, ext_vol *out, i
         if (!valid[i] || !linux_partition(p)) continue;
         /* Never give a worker an extent aliased by another partition entry. */
         for (j = 0; j < layout->PartitionCount; j++)
-            if (i != j && valid[j] && starts[i] < ends[j] && starts[j] < ends[i]) {
+            if (i != j && valid[j] && !extended_partition(&layout->PartitionEntry[j])
+                && starts[i] < ends[j] && starts[j] < ends[i]) {
                 overlap = 1;
                 break;
             }
