@@ -548,20 +548,33 @@ command_done:
 
 /* Enable a privilege temporarily available to LocalSystem while it creates a
  * process under the LocalService service logon. */
-static int ew_enable_privilege(const wchar_t *name)
+static int ew_set_privilege(const wchar_t *name, int enabled)
 {
     HANDLE token;
     TOKEN_PRIVILEGES tp;
     LUID luid;
     DWORD error;
+    BOOL adjusted;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return -1;
     if (!LookupPrivilegeValueW(NULL, name, &luid)) { CloseHandle(token); return -1; }
     memset(&tp, 0, sizeof tp);
-    tp.PrivilegeCount = 1; tp.Privileges[0].Luid = luid; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    AdjustTokenPrivileges(token, FALSE, &tp, sizeof tp, NULL, NULL);
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = enabled ? SE_PRIVILEGE_ENABLED : 0;
+    adjusted = AdjustTokenPrivileges(token, FALSE, &tp, sizeof tp, NULL, NULL);
     error = GetLastError();
     CloseHandle(token);
-    return error == ERROR_NOT_ALL_ASSIGNED ? -1 : 0;
+    return !adjusted || error == ERROR_NOT_ALL_ASSIGNED ? -1 : 0;
+}
+
+static int ew_enable_privilege(const wchar_t *name)
+{
+    return ew_set_privilege(name, 1);
+}
+
+static void ew_disable_privilege(const wchar_t *name)
+{
+    (void)ew_set_privilege(name, 0);
 }
 
 static int ew_pipe_client_is_worker(HANDLE pipe, DWORD expected_pid, PSID local_service_sid)
@@ -602,6 +615,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     DWORD mode;
     HANDLE worker_thread = NULL;
     int connected = 0;
+    BOOL created = FALSE;
 
     memset(r, 0, sizeof *r);
     r->pipe = r->process = r->job = NULL;
@@ -625,6 +639,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     r->pipe = CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1, 65536, 65536, 0, &sa);
+    ew_disable_privilege(SE_SECURITY_NAME);
     if (r->pipe == INVALID_HANDLE_VALUE) { r->pipe = NULL; goto fail; }
 
     if (!LogonUserW(L"LocalService", L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE,
@@ -652,8 +667,11 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     command[MAX_PATH + 255] = 0;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     memset(&pi, 0, sizeof pi);
-    if (!CreateProcessAsUserW(restricted, exe, command, NULL, NULL, FALSE,
-                              CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) goto fail;
+    created = CreateProcessAsUserW(restricted, exe, command, NULL, NULL, FALSE,
+                                    CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    ew_disable_privilege(SE_INCREASE_QUOTA_NAME);
+    ew_disable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
+    if (!created) goto fail;
     r->process = pi.hProcess;
     worker_thread = pi.hThread;
 
@@ -718,6 +736,9 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     return 0;
 
 fail:
+    ew_disable_privilege(SE_SECURITY_NAME);
+    ew_disable_privilege(SE_INCREASE_QUOTA_NAME);
+    ew_disable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
     if (worker_thread) CloseHandle(worker_thread);
     if (r->job) TerminateJobObject(r->job, ERROR_PROCESS_ABORTED);
     if (r->process) TerminateProcess(r->process, ERROR_PROCESS_ABORTED);
