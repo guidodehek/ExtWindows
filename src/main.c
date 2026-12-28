@@ -884,11 +884,9 @@ static int explorer_menu(int install, const wchar_t *exe)
     LONG r;
     const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount";
     const wchar_t *about = L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion";
-    const wchar_t *format = L"Software\\Classes\\Drive\\shell\\ExtWindowsFormat";
     if (!install) {
         RegDeleteTreeW(HKEY_CURRENT_USER, root);
         RegDeleteTreeW(HKEY_CURRENT_USER, about);
-        RegDeleteTreeW(HKEY_CURRENT_USER, format);
         return 0;
     }
     r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
@@ -910,17 +908,6 @@ static int explorer_menu(int install, const wchar_t *exe)
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"ExtWindows version / Check for updates", sizeof(L"ExtWindows version / Check for updates"));
     RegCloseKey(key);
     r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion\\command",
-                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\\"%ls\\" format-ui", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, format, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Format with ExtWindows...", sizeof(L"Format with ExtWindows..."));
-    RegCloseKey(key);
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsFormat\\command",
                         0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
@@ -1116,14 +1103,6 @@ static int run(int argc, wchar_t **argv)
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
         wprintf(L"ExtWindows %hs\\n", EXTWINDOWS_VERSION);
         return 0;
-    }
-    if (argc == 2 && !wcscmp(argv[1], L"format-ui")) {
-        SHELLEXECUTEINFOW se = {0};
-        wchar_t self[MAX_PATH];
-        if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return 1;
-        se.cbSize = sizeof se; se.lpVerb = L"open"; se.lpFile = self;
-        se.lpParameters = L"list --pause"; se.nShow = SW_SHOW;
-        return ShellExecuteExW(&se) ? 0 : 1;
     }
     if (argc == 2 && !wcscmp(argv[1], L"check-updates")) {
         wprintf(L"ExtWindows %hs\\nChecking GitHub releases...\\n", EXTWINDOWS_VERSION);
