@@ -901,7 +901,7 @@ static int explorer_menu(int install, const wchar_t *exe)
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\\"%ls\\" check-updates", exe);
+    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" check-updates", exe);
     command[MAX_PATH + 79] = 0;
     r = RegCreateKeyExW(HKEY_CURRENT_USER, about, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
