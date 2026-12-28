@@ -753,7 +753,8 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     }
     meta.why_ro[sizeof meta.why_ro - 1] = 0;
     meta.label[sizeof meta.label - 1] = 0;
-    m->writable = meta.writable && m->src.write_allowed;
+    m->src.write_allowed = m->src.write_allowed && meta.writable;
+    m->writable = m->src.write_allowed;
     m->replayed = meta.replayed;
     memcpy(m->uuid, meta.uuid, sizeof m->uuid);
     if (m->replayed) logline(L"disk %d: completed the changes that were interrupted last time", disk);
