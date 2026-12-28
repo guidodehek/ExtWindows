@@ -20,6 +20,8 @@
 #include "efs.h"
 #include "ext.h"
 
+#define EXTWINDOWS_VERSION "0.5"
+#define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
 #define MAX_MOUNTS 24
@@ -881,7 +883,8 @@ static int explorer_menu(int install, const wchar_t *exe)
     wchar_t command[MAX_PATH + 80];
     LONG r;
     const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount";
-    if (!install) { RegDeleteTreeW(HKEY_CURRENT_USER, root); return 0; }
+    const wchar_t *about = L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion";
+    if (!install) { RegDeleteTreeW(HKEY_CURRENT_USER, root); RegDeleteTreeW(HKEY_CURRENT_USER, about); return 0; }
     r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Unmount with ExtWindows", sizeof(L"Unmount with ExtWindows"));
@@ -890,6 +893,17 @@ static int explorer_menu(int install, const wchar_t *exe)
     _snwprintf(command, MAX_PATH + 79, L"\"%ls\" unmount \"%%1\"", exe);
     command[MAX_PATH + 79] = 0;
     r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount\\command",
+                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    _snwprintf(command, MAX_PATH + 79, L"\\"%ls\\" check-updates", exe);
+    command[MAX_PATH + 79] = 0;
+    r = RegCreateKeyExW(HKEY_CURRENT_USER, about, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"ExtWindows version / Check for updates", sizeof(L"ExtWindows version / Check for updates"));
+    RegCloseKey(key);
+    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion\\command",
                         0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
@@ -1082,6 +1096,14 @@ static int run(int argc, wchar_t **argv)
     }
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
     if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
+    if (argc == 2 && !wcscmp(argv[1], L"version")) {
+        wprintf(L"ExtWindows %hs\\n", EXTWINDOWS_VERSION);
+        return 0;
+    }
+    if (argc == 2 && !wcscmp(argv[1], L"check-updates")) {
+        wprintf(L"ExtWindows %hs\\nChecking GitHub releases...\\n", EXTWINDOWS_VERSION);
+        return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
+    }
     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
     if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
