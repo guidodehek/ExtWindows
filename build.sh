@@ -49,7 +49,7 @@ ${WINDRES:-windres} src/version.rc -O coff -o "$W/extwindows-version.o"
 echo "+ ${CC:-x86_64-w64-mingw32-gcc} -> dist/ExtWindows.exe"
 ${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \
   -D_WIN32_WINNT=0x0A00 \
-  -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs.c src/jnl.c src/ext.c \
+  -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs_worker.c src/efs.c src/jnl.c src/ext.c \
   "$W/extwindows-version.o" "$W/lib/libext2fs.a" "$W/lib/libcom_err.a" -ladvapi32 -lshell32 -lole32 -luuid -luser32 -lws2_32 -lpthread
 
 cp install.cmd uninstall.cmd dist/
