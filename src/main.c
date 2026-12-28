@@ -717,7 +717,7 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     for (i = 0; i < MAX_MOUNTS && !m; i++) if (!mounts[i].used) m = &mounts[i];
     if (!m) return -1;
     memset(m, 0, sizeof *m);
-    m->src = *src; m->src.write_allowed = write; m->disk = disk; m->base = src->base;
+    m->src = *src; m->src.write_allowed = 0; m->disk = disk; m->base = src->base;
     if (disk >= 0) hide_raw_drive(m);
     if (write && disk >= 0) {
         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
@@ -726,6 +726,8 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
             logline(L"disk %d: another program holds the volume, mounting read-only", disk);
         }
     }
+    /* The broker, not the worker, decides whether writes are permitted. */
+    m->src.write_allowed = write;
 
     /* The filesystem parser runs only in the restricted worker. The broker
        passes it a pipe-backed efs_dev; no physical-disk HANDLE is inherited. */
