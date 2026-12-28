@@ -563,6 +563,7 @@ static int ew_set_privilege(const wchar_t *name, int enabled)
     tp.PrivilegeCount = 1;
     tp.Privileges[0].Luid = luid;
     tp.Privileges[0].Attributes = enabled ? SE_PRIVILEGE_ENABLED : 0;
+    SetLastError(ERROR_SUCCESS);
     adjusted = AdjustTokenPrivileges(token, FALSE, &tp, sizeof tp, NULL, NULL);
     error = GetLastError();
     CloseHandle(token);
