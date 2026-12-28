@@ -609,9 +609,15 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     local_sid = (PSID)sidbuf;
     if (!CreateWellKnownSid(WinLocalServiceSid, NULL, local_sid, &sidlen)
         || !SystemFunction036(nonce, sizeof nonce)
-        || !GetModuleFileNameW(NULL, exe, MAX_PATH)) goto fail;
-    _snwprintf(pipe_name, 127, L"\\\\.\\pipe\\ExtWindowsEfs_%08lx%08lx",
-               (unsigned long)*(uint32_t *)nonce, (unsigned long)*(uint32_t *)(nonce + 4));
+        || !GetModuleFileNameW(NULL, exe, MAX_PATH)
+        || ew_enable_privilege(SE_SECURITY_NAME)) goto fail;
+    {
+        uint32_t nonce_a, nonce_b;
+        memcpy(&nonce_a, nonce, sizeof nonce_a);
+        memcpy(&nonce_b, nonce + sizeof nonce_a, sizeof nonce_b);
+        _snwprintf(pipe_name, 127, L"\\\\.\\pipe\\ExtWindowsEfs_%08lx%08lx",
+                   (unsigned long)nonce_a, (unsigned long)nonce_b);
+    }
     pipe_name[127] = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;;GA;;;SY)(A;;GA;;;LS)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd, NULL)) goto fail;
