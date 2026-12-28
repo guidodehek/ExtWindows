@@ -20,7 +20,7 @@
 #include "efs.h"
 #include "ext.h"
 
-#define EXTWINDOWS_VERSION "0.5"
+#define EXTWINDOWS_VERSION "0.4.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
@@ -877,80 +877,6 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
-static int menu_subcommand(const wchar_t *root, const wchar_t *name,
-                           const wchar_t *label, const wchar_t *exe, const wchar_t *args)
-{
-    HKEY key;
-    wchar_t path[512], command[MAX_PATH + 80];
-    LONG r;
-    _snwprintf(path, 511, L"%ls\\ExtendedSubCommandsKey\\Shell\\%ls", root, name);
-    path[511] = 0;
-    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)label,
-                       (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    if (r != ERROR_SUCCESS) return 1;
-
-    wcscat(path, L"\\command");
-    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" %ls", exe, args);
-    command[MAX_PATH + 79] = 0;
-    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
-                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    return r == ERROR_SUCCESS ? 0 : 1;
-}
-
-static int explorer_menu(int install, const wchar_t *exe)
-{
-    const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindows";
-    HKEY key;
-    LONG r;
-    if (!install) {
-        RegDeleteTreeW(HKEY_CURRENT_USER, root); /* remove registrations from earlier per-user installs */
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, root);
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
-        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Format");
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Unmount");
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-        return 0;
-    }
-
-    /* Remove previous per-user and CommandStore registrations before installing the
-       documented ExtendedSubCommandsKey layout machine-wide. */
-    RegDeleteTreeW(HKEY_CURRENT_USER, root);
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, root);
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Format");
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Unmount");
-
-    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    /* Microsoft documents the parent default value as unset (not an
-       explicitly empty string). The key was deleted above, so only set MUIVerb. */
-    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
-    RegCloseKey(key);
-    if (r != ERROR_SUCCESS) return 1;
-
-    /* Use the documented ExtendedSubCommandsKey subkey layout, and do not
-       apply a shell-property filter: Explorer versions differ in their volume
-       property reporting for WinFsp-mounted drives. */
-    if (menu_subcommand(root, L"Version", L"Version", exe, L"version")
-        || menu_subcommand(root, L"Format", L"Format...", exe, L"format")
-        || menu_subcommand(root, L"Unmount", L"Unmount", exe, L"unmount \"%1\""))
-        return 1;
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-    return 0;
-}
-
 static void WINAPI service_main(DWORD argc, LPWSTR *argv)
 {
     static const GUID disk_class = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
@@ -1153,11 +1079,9 @@ static int setup(int install, const wchar_t *reader)
                                       NULL, NULL, NULL, NULL, NULL, NULL)
             && StartServiceW(s, 0, NULL)) rc = 0;
         else logline(L"could not configure or start the ExtWindows service");
-        /* Register the menu and PATH independently, even if service startup fails. */
-        if (explorer_menu(1, exe)) { logline(L"could not register the Explorer context menu"); rc = 1; }
+        /* Add the installed executable directory to PATH independently of service startup. */
         if (update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
     } else if (s && DeleteService(s)) {
-        explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
         rc = 0;
