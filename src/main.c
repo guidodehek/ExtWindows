@@ -150,9 +150,11 @@ static int lock_volumes(int disk, uint64_t base, uint64_t len, HANDLE *held)
 
 /* ---- one mounted volume ---- */
 
+struct open_handle;
 typedef struct {
     int used, seen, disk, nlocks, closing;
     volatile LONG open_handles;
+    struct open_handle *open_files;
     uint64_t base;
     uint8_t uuid[16];
     source src;
@@ -228,7 +230,9 @@ static UINT64 filetime(int64_t unix_time)
 
 #define VOL(fs) ((volume *)(fs)->UserContext)
 
-typedef struct { uint32_t ino, epoch; int locked, isdir; } handle;
+typedef struct open_handle { uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next; } handle;
+#define PIPE_PATH_CHARS 2048
+typedef struct { DWORD result; wchar_t paths[PIPE_PATH_CHARS]; } pipe_reply;
 
 static NTSTATUS status(int e)
 {
@@ -264,11 +268,13 @@ static int lookup(volume *m, const wchar_t *name, efs_node *n)
     return efs_lookup(&m->v, (const u16 *)name, wcslen(name), n);
 }
 
-static handle *new_handle(volume *m, const efs_node *n)
+static handle *new_handle(volume *m, const efs_node *n, const wchar_t *name)
 {
-    handle *h = malloc(sizeof *h);
+    handle *h = calloc(1, sizeof *h);
     efs_stat st;
     if (!h || efs_getattr(&m->v, n->ino, &st)) { free(h); return NULL; }
+    h->name = _wcsdup(name);
+    if (!h->name) { free(h); return NULL; }
     h->ino = n->ino;
     h->epoch = efs_epoch(&m->v, n->ino);
     h->isdir = LINUX_S_ISDIR(st.mode);
@@ -331,8 +337,8 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     (void)options; (void)access;
     ENTER(m);
     r = m->closing ? EFS_DENIED : lookup(m, name, &n);
-    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) InterlockedIncrement(&m->open_handles);
+    if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
+    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
     if (r) { free(h); return status(r); }
     *ctx = h;
@@ -349,8 +355,8 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     (void)access; (void)attr; (void)sd; (void)alloc;
     ENTER(m);
     r = m->closing ? EFS_DENIED : efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
-    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) InterlockedIncrement(&m->open_handles);
+    if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
+    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
     if (r) { free(h); return status(r); }
     *ctx = h;
@@ -384,7 +390,18 @@ static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
     LEAVE(m);
 }
 
-static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx) { if (ctx) InterlockedDecrement(&VOL(fs)->open_handles); free(ctx); }
+static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx, **p;
+    if (!h) return;
+    ENTER(m);
+    for (p = (handle **)&m->open_files; *p && *p != h; p = &(*p)->next) { }
+    if (*p == h) { *p = h->next; InterlockedDecrement(&m->open_handles); }
+    LEAVE(m);
+    free(h->name);
+    free(h);
+}
 
 static NTSTATUS op_read(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG done)
 {
@@ -822,7 +839,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
     while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
         HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, 0, 16, 250, &sa);
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, sizeof(pipe_reply), 16, 250, &sa);
         if (pipe == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
         {
             BOOL connected = FALSE;
@@ -834,7 +851,6 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 if (error != ERROR_PIPE_LISTENING || WaitForSingleObject(stop_event, 50) != WAIT_TIMEOUT) break;
             }
             if (connected) {
-                typedef struct { DWORD result; } pipe_reply;
                 wchar_t request[4] = {0};
                 pipe_reply reply = {1};
                 DWORD got = 0, sent = 0;
@@ -847,6 +863,22 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                     for (i = 0; i < MAX_MOUNTS; i++)
                         if (mounts[i].used && mounts[i].letter[0] == request[2]) {
                             reply.result = unmount(&mounts[i], 0) ? 2 : 0;
+                            if (reply.result == 2) {
+                                handle *h;
+                                size_t used = 0;
+                                ENTER(&mounts[i]);
+                                for (h = (handle *)mounts[i].open_files; h; h = h->next) {
+                                    int n = _snwprintf(reply.paths + used, PIPE_PATH_CHARS - used, L"  %ls\r\n", h->name);
+                                    if (n < 0 || (size_t)n >= PIPE_PATH_CHARS - used) {
+                                        static const wchar_t more[] = L"  ... (list truncated)\r\n";
+                                        size_t chars = sizeof more / sizeof more[0];
+                                        if (PIPE_PATH_CHARS - used > chars) wcscpy(reply.paths + PIPE_PATH_CHARS - chars, more);
+                                        break;
+                                    }
+                                    used += (size_t)n;
+                                }
+                                LEAVE(&mounts[i]);
+                            }
                             break;
                         }
                     LeaveCriticalSection(&mounts_guard);
@@ -860,8 +892,6 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     LocalFree(sd);
     return 0;
 }
-
-typedef struct { DWORD result; } pipe_reply;
 
 static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
 {
@@ -887,7 +917,11 @@ static int request_unmount(const wchar_t *drive)
     if (pipe_request(L'U', drive[0], &reply)) {
         wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
     }
-    if (reply.result == 2) { wprintf(L"Close files and Explorer windows using %ls, then try again.\n", drive); return 1; }
+    if (reply.result == 2) {
+        wprintf(L"Cannot unmount %ls; these files or folders still have open handles:\n%ls", drive, reply.paths[0] ? reply.paths : L"  (Windows did not report a path)\n");
+        wprintf(L"Close the listed items (or the applications using them) and try again.\n");
+        return 1;
+    }
     if (reply.result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
     wprintf(L"Unmounted %ls.\n", drive);
     return 0;
