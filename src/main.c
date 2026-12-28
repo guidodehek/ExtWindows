@@ -877,8 +877,36 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
-/* Register a machine-wide static cascading menu using the documented
-   SubCommands + CommandStore layout. The parent default value is left unset. */
+/* Add one static command to Explorer's CommandStore. */
+static int menu_store_verb(const wchar_t *store, const wchar_t *name,
+                           const wchar_t *label, const wchar_t *exe, const wchar_t *args)
+{
+    HKEY key;
+    wchar_t path[512], command[MAX_PATH + 128];
+    LONG r;
+
+    _snwprintf(path, 511, L"%ls\\%ls", store, name);
+    path[511] = 0;
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    /* The CommandStore verb's default value is its displayed label. */
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)label,
+                       (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return 1;
+
+    wcscat(path, L"\\command");
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    _snwprintf(command, MAX_PATH + 127, L"\"%ls\" %ls", exe, args);
+    command[MAX_PATH + 127] = 0;
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
+                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS ? 0 : 1;
+}
+
+/* Register the machine-wide drive menu using Microsoft's SubCommands + CommandStore layout. */
 static int explorer_menu(int install, const wchar_t *exe)
 {
     static const wchar_t *verbs[] = {
@@ -888,15 +916,23 @@ static int explorer_menu(int install, const wchar_t *exe)
     };
     const wchar_t *parent = L"Software\\Classes\\Drive\\shell\\ExtWindows";
     const wchar_t *store = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
+    const wchar_t *subcommands =
+        L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount";
+    const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount" };
+    const wchar_t *arguments[] = {
+        L"version --pause",
+        L"format",
+        L"unmount \"%1\" --pause"
+    };
     HKEY key;
     LONG r;
-    wchar_t path[512], command[MAX_PATH + 80];
     int i;
 
     if (!install) {
         RegDeleteTreeW(HKEY_CURRENT_USER, parent);
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, parent);
         for (i = 0; i < (int)(sizeof verbs / sizeof verbs[0]); i++) {
+            wchar_t path[512];
             _snwprintf(path, 511, L"%ls\\%ls", store, verbs[i]);
             path[511] = 0;
             RegDeleteTreeW(HKEY_LOCAL_MACHINE, path);
@@ -913,35 +949,17 @@ static int explorer_menu(int install, const wchar_t *exe)
     explorer_menu(0, NULL);
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, parent, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
+    /* Leave the parent's (Default) value unset; MUIVerb labels the menu. */
     r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows",
                        sizeof(L"ExtWindows"));
     if (r == ERROR_SUCCESS)
-        r = RegSetValueExW(key, L"SubCommands", 0, REG_SZ,
-                           (const BYTE *)L"ExtWindows.Version",
-                           sizeof(L"ExtWindows.Version"));
+        r = RegSetValueExW(key, L"SubCommands", 0, REG_SZ, (const BYTE *)subcommands,
+                           (DWORD)((wcslen(subcommands) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return 1;
 
-    /* Version is deliberately the only first-pass item: it tests the submenu
-       registration independently of format and unmount command behaviour. */
-    _snwprintf(path, 511, L"%ls\\ExtWindows.Version", store);
-    path[511] = 0;
-    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    /* A CommandStore static verb needs a display string on the verb key. */
-    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Version", sizeof(L"Version"));
-    RegCloseKey(key);
-    if (r != ERROR_SUCCESS) return 1;
-
-    wcscat(path, L"\\command");
-    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" version", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
-                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    if (r != ERROR_SUCCESS) return 1;
+    for (i = 0; i < (int)(sizeof verbs / sizeof verbs[0]); i++)
+        if (menu_store_verb(store, verbs[i], labels[i], exe, arguments[i])) return 1;
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 0;
