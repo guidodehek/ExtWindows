@@ -578,6 +578,17 @@ static int unmount(volume *m, int force)
     logline(L"unmounting %ls", m->letter);
     p_FspFileSystemStopDispatcher(m->fsp);
     p_FspFileSystemDelete(m->fsp);
+    if (force) {
+        handle *h = (handle *)m->open_files;
+        while (h) {
+            handle *next = h->next;
+            free(h->name);
+            free(h);
+            h = next;
+        }
+        m->open_files = NULL;
+        m->open_handles = 0;
+    }
     {
         uint8_t uuid[16];
         if (raw_read(&m->src, 1024 + 0x68, uuid, 16) || memcmp(uuid, m->uuid, 16)) {
@@ -914,7 +925,7 @@ static int request_unmount(const wchar_t *drive, int force)
     pipe_reply reply = {1};
     if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
         || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
-    if (force) wprintf(L"WARNING: force-unmounting %ls with open handles may cause data loss.\\n", drive);
+    if (force) wprintf(L"WARNING: force-unmounting %ls with open handles may cause data loss.\n", drive);
     if (pipe_request(force ? L'F' : L'U', drive[0], &reply)) {
         wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
     }
