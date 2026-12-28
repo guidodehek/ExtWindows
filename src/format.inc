@@ -190,22 +190,3 @@ static int list_or_format(int argc, wchar_t **argv)
     }
     return do_format(disk, number, type, label, yes);
 }
-
-static int create_image(const wchar_t *path, unsigned long long megabytes)
-{
-    source s = {0};
-    efs_dev dev = {0};
-    LARGE_INTEGER size;
-    int rc;
-    if (megabytes < 16 || megabytes > 1u << 20) return 1;
-    s.h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (s.h == INVALID_HANDLE_VALUE) { wprintf(L"Cannot create the file (does it exist already?).\n"); return 1; }
-    s.sector = 512;
-    s.len = megabytes << 20;
-    size.QuadPart = (LONGLONG)s.len;
-    dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
-    rc = !SetFilePointerEx(s.h, size, NULL, FILE_BEGIN) || !SetEndOfFile(s.h) || efs_format(&dev, s.len, 4, "image");
-    CloseHandle(s.h);
-    wprintf(rc ? L"Failed.\n" : L"Created.\n");
-    return rc;
-}
