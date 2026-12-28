@@ -300,7 +300,12 @@ static void restore_raw_drive(volume *m)
 
 static UINT64 filetime(int64_t unix_time)
 {
-    return unix_time < -11644473600LL ? 0 : (UINT64)(unix_time + 11644473600LL) * 10000000u;
+    uint64_t seconds;
+    if (unix_time < -11644473600LL) return 0;
+    if (unix_time > INT64_MAX - 11644473600LL) return UINT64_MAX;
+    seconds = (uint64_t)(unix_time + 11644473600LL);
+    if (seconds > UINT64_MAX / 10000000u) return UINT64_MAX;
+    return seconds * 10000000u;
 }
 
 #define VOL(fs) ((volume *)(fs)->UserContext)
@@ -393,7 +398,10 @@ static NTSTATUS op_volume_info(FSP_FILE_SYSTEM *fs, FSP_FSCTL_VOLUME_INFO *vi)
     size_t n = wcslen(m->label);
     uint64_t total = 0, avail = 0;
     ENTER(m);
-    if (efs_remote_space(&m->worker, &total, &avail)) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
+    if (efs_remote_space(&m->worker, &total, &avail) || !total || avail > total) {
+        LEAVE(m);
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
     LEAVE(m);
     vi->TotalSize = total;
     vi->FreeSize = avail;
@@ -737,11 +745,14 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     }
     memset(&meta, 0, sizeof meta);
     rc = efs_remote_open(&m->worker, write, &meta);
-    if (rc != EFS_OK) {
-        logline(L"disk %d offset %llu: unsupported or damaged file system (worker result %d)",
+    if (rc != EFS_OK || (meta.writable != 0 && meta.writable != 1)
+        || (meta.replayed != 0 && meta.replayed != 1)) {
+        logline(L"disk %d offset %llu: unsupported, damaged or invalid worker response (result %d)",
                 disk, (unsigned long long)src->base, rc);
         goto worker_fail;
     }
+    meta.why_ro[sizeof meta.why_ro - 1] = 0;
+    meta.label[sizeof meta.label - 1] = 0;
     m->writable = meta.writable;
     m->replayed = meta.replayed;
     memcpy(m->uuid, meta.uuid, sizeof m->uuid);
