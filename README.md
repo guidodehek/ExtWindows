@@ -59,13 +59,6 @@ not deleted. The original drive-letter mount point is restored when the
 ExtWindows volume is unmounted. If Windows refuses to remove or restore the
 mount point, the event is recorded in the log.
 
-### Windows publisher information
-
-The executable's Windows version information identifies `guidodehek` as its
-company. This metadata is not a digital signature. Until the executable is
-signed with a trusted Authenticode certificate, Windows UAC will show an
-unknown publisher.
-
 ## Unmounting
 
 Unmount a drive with:
