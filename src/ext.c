@@ -40,8 +40,12 @@ int ext_open(ext_fs *fs, ext_read_fn read, void *ctx)
         fs->desc_size = le16(sb + 0xFE);
     }
     if (fs->incompat & ~SUPPORTED_INCOMPAT) return -1;
+    /* Reject inconsistent geometry before it can drive metadata arithmetic or allocation. */
+    if (fs->bs < 1024 || fs->bs > 65536 || !fs->blocks || !fs->inodes
+        || !fs->ipg || !fs->bpg || fs->first_data >= fs->blocks) return -1;
     if (fs->inode_size < 128 || fs->inode_size > fs->bs || (fs->inode_size & (fs->inode_size - 1))) return -1;
     if (fs->desc_size < 32 || fs->desc_size > fs->bs || (fs->desc_size & (fs->desc_size - 1))) return -1;
+    if (fs->blocks > UINT64_MAX / fs->bs) return -1;
     fs->cache = malloc((size_t)EXT_CACHE_SLOTS * fs->bs);
     return fs->cache ? 0 : -1;
 }
@@ -53,7 +57,7 @@ static const uint8_t *meta(ext_fs *fs, uint64_t blk)
 {
     unsigned s = (unsigned)(blk % EXT_CACHE_SLOTS);
     uint8_t *p = fs->cache + (size_t)s * fs->bs;
-    if (!blk || blk >= fs->blocks) return NULL;
+    if (!blk || blk >= fs->blocks || blk > UINT64_MAX / fs->bs) return NULL;
     if (fs->tag[s] != blk) {
         fs->tag[s] = 0;
         if (fs->read(fs->ctx, blk * fs->bs, p, fs->bs)) return NULL;
@@ -76,7 +80,7 @@ int ext_get_inode(ext_fs *fs, uint32_t ino, ext_inode *out)
     uint64_t group, table, blk, mbg;
     uint32_t per, index, off, extra = 0;
 
-    if (ino == 0 || ino > fs->inodes) return -1;
+    if (!fs->ipg || !fs->desc_size || !fs->bs || ino == 0 || ino > fs->inodes) return -1;
     group = (ino - 1) / fs->ipg;
     index = (ino - 1) % fs->ipg;
     per = fs->bs / fs->desc_size;
@@ -207,7 +211,7 @@ static int inline_data(ext_fs *fs, const ext_inode *in, uint8_t **data, uint32_t
             if (raw[e + 1] == 7 && raw[e] == 4 && e + 20 <= fs->inode_size && !memcmp(raw + e + 16, "data", 4)) {
                 voff = start + le16(raw + e + 2);
                 vlen = le32(raw + e + 8);
-                if (vlen > fs->inode_size || voff + vlen > fs->inode_size) vlen = 0;
+                if (vlen > fs->inode_size || voff > fs->inode_size || vlen > fs->inode_size - voff) vlen = 0;
                 break;
             }
         }
@@ -246,11 +250,15 @@ int ext_pread(ext_fs *fs, const ext_inode *in, uint64_t off, void *buf, uint32_t
                 run++;
             }
         }
-        avail = run * fs->bs - skip;
+        if (!run || run > UINT64_MAX / fs->bs) return -1;
+        avail = run * fs->bs;
+        if (avail < skip) return -1;
+        avail -= skip;
         take = avail < len ? (uint32_t)avail : len;
         if (!pb) memset(dst, 0, take);
         else {
             if (pb >= fs->blocks || (skip + (uint64_t)take + fs->bs - 1) / fs->bs > fs->blocks - pb) return -1;
+            if (pb > (UINT64_MAX - skip) / fs->bs) return -1;
             if (fs->read(fs->ctx, pb * fs->bs + skip, dst, take)) return -1;
         }
         dst += take; off += take; len -= take;

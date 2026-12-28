@@ -573,11 +573,14 @@ static int unmount(volume *m, int force)
         logline(L"%ls: unmount refused because files or folders are still open", m->letter);
         return -1;
     }
-    if (efs_sync(&m->v)) logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
     LEAVE(m);
     logline(L"unmounting %ls", m->letter);
+    /* Stop and drain callbacks before the final sync so no late write can follow it. */
     p_FspFileSystemStopDispatcher(m->fsp);
     p_FspFileSystemDelete(m->fsp);
+    ENTER(m);
+    if (efs_sync(&m->v)) logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
+    LEAVE(m);
     if (force) {
         handle *h = (handle *)m->open_files;
         while (h) {
@@ -842,9 +845,9 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
     wchar_t sddl[512];
-    const wchar_t *sid = service_reader && !wcscmp(service_reader, L"*") ? L"S-1-5-11" : service_reader;
     (void)unused;
-    _snwprintf(sddl, 511, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%ls)", sid);
+    /* Unmount changes global volume state. Keep the control pipe administrator-only. */
+    wcscpy(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     sddl[511] = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) return 1;
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
@@ -869,7 +872,22 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
                 if (got == sizeof request && (request[0] == L'U' || request[0] == L'F') && request[1] == L':'
                     && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
-                    int i;
+                    int i, authorized = 0;
+                    HANDLE token = NULL;
+                    BYTE admin_buffer[SECURITY_MAX_SID_SIZE];
+                    DWORD admin_size = sizeof admin_buffer;
+                    PSID admin_sid = (PSID)admin_buffer;
+                    /* Check the impersonated caller, not the service's SYSTEM token. */
+                    if (ImpersonateNamedPipeClient(pipe)) {
+                        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)
+                            && CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid, &admin_size)) {
+                            BOOL member = FALSE;
+                            if (CheckTokenMembership(token, admin_sid, &member)) authorized = member != FALSE;
+                        }
+                        if (token) CloseHandle(token);
+                        RevertToSelf();
+                    }
+                    if (authorized) {
                     EnterCriticalSection(&mounts_guard);
                     for (i = 0; i < MAX_MOUNTS; i++)
                         if (mounts[i].used && mounts[i].letter[0] == request[2]) {
@@ -893,6 +911,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                             break;
                         }
                     LeaveCriticalSection(&mounts_guard);
+                    }
                 }
                 WriteFile(pipe, &reply, sizeof reply, &sent, NULL);
             }

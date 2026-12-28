@@ -62,3 +62,14 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+
+  parser-fuzz:
+    name: Fuzz ext filesystem parser
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Build and fuzz parser
+        run: FUZZ_SECONDS=30 sh tests/fuzz.sh
