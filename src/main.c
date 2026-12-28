@@ -833,19 +833,25 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 if (error != ERROR_PIPE_LISTENING || WaitForSingleObject(stop_event, 50) != WAIT_TIMEOUT) break;
             }
             if (connected) {
-                wchar_t request[3] = {0}; DWORD got = 0, result = 1;
+                typedef struct { DWORD result; int disk; uint64_t base; } pipe_reply;
+                wchar_t request[4] = {0};
+                pipe_reply reply = {1, -1, 0};
+                DWORD got = 0, sent = 0;
                 while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
-                if (got == sizeof request && request[1] == L':' && request[0] >= L'A' && request[0] <= L'Z') {
-                int i;
-                EnterCriticalSection(&mounts_guard);
-                for (i = 0; i < MAX_MOUNTS; i++)
-                    if (mounts[i].used && mounts[i].letter[0] == request[0]) {
-                        result = unmount(&mounts[i], 0) ? 2 : 0; break;
-                    }
-                LeaveCriticalSection(&mounts_guard);
-            }
-                { DWORD sent = 0; WriteFile(pipe, &result, sizeof result, &sent, NULL); }
+                if (got == sizeof request && request[1] == L':' && request[2] >= L'A' && request[2] <= L'Z'
+                    && request[3] == 0 && (request[0] == L'U' || request[0] == L'F')) {
+                    int i;
+                    EnterCriticalSection(&mounts_guard);
+                    for (i = 0; i < MAX_MOUNTS; i++)
+                        if (mounts[i].used && mounts[i].letter[0] == request[2]) {
+                            if (request[0] == L'U') reply.result = unmount(&mounts[i], 0) ? 2 : 0;
+                            else { reply.disk = mounts[i].disk; reply.base = mounts[i].base; reply.result = 0; }
+                            break;
+                        }
+                    LeaveCriticalSection(&mounts_guard);
+                }
+                WriteFile(pipe, &reply, sizeof reply, &sent, NULL);
             }
         }
         DisconnectNamedPipe(pipe);
@@ -855,24 +861,51 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     return 0;
 }
 
-static int request_unmount(const wchar_t *drive)
+typedef struct { DWORD result; int disk; uint64_t base; } pipe_reply;
+
+static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
 {
     HANDLE pipe;
-    DWORD wrote = 0, got = 0, result = 1;
-    wchar_t request[3];
-    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
-        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
-    request[0] = drive[0]; request[1] = L':'; request[2] = 0;
-    if (!WaitNamedPipeW(PIPE_NAME, 5000)) { wprintf(L"ExtWindows service is not available.\n"); return 1; }
+    DWORD wrote = 0, got = 0;
+    wchar_t request[4] = { operation, L':', letter, 0 };
+    if (!WaitNamedPipeW(PIPE_NAME, 5000)) return 1;
     pipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (pipe == INVALID_HANDLE_VALUE) { wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1; }
+    if (pipe == INVALID_HANDLE_VALUE) return 1;
     if (!WriteFile(pipe, request, sizeof request, &wrote, NULL) || wrote != sizeof request
-        || !ReadFile(pipe, &result, sizeof result, &got, NULL) || got != sizeof result) {
+        || !ReadFile(pipe, reply, sizeof *reply, &got, NULL) || got != sizeof *reply) {
         CloseHandle(pipe); return 1;
     }
     CloseHandle(pipe);
-    if (result == 2) { wprintf(L"Close files and Explorer windows using %ls, then try again.\n", drive); return 1; }
-    if (result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
+    return 0;
+}
+
+static int request_format_target(const wchar_t *drive, int *disk, uint64_t *base)
+{
+    pipe_reply reply = {1, -1, 0};
+    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
+        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
+    if (pipe_request(L'F', drive[0], &reply)) {
+        wprintf(L"Cannot contact the ExtWindows service; formatting was cancelled.\n");
+        return 1;
+    }
+    if (reply.result || reply.disk < 0 || reply.disk > 31 || !reply.base) {
+        wprintf(L"No unambiguous ExtWindows mount was found for %ls; formatting was cancelled.\n", drive);
+        return 1;
+    }
+    *disk = reply.disk; *base = reply.base;
+    return 0;
+}
+
+static int request_unmount(const wchar_t *drive)
+{
+    pipe_reply reply = {1, -1, 0};
+    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
+        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
+    if (pipe_request(L'U', drive[0], &reply)) {
+        wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
+    }
+    if (reply.result == 2) { wprintf(L"Close files and Explorer windows using %ls, then try again.\n", drive); return 1; }
+    if (reply.result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
     wprintf(L"Unmounted %ls.\n", drive);
     return 0;
 }
@@ -921,7 +954,7 @@ static int explorer_menu(int install, const wchar_t *exe)
     const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount" };
     const wchar_t *arguments[] = {
         L"version --pause",
-        L"format",
+        L"format-drive \"%1\" --pause",
         L"unmount \"%1\" --pause"
     };
     HKEY key;
@@ -1218,6 +1251,7 @@ static int run(int argc, wchar_t **argv)
     }
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
     if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"format-drive")) return format_drive(argv[2]);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
         wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
