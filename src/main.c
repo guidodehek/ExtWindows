@@ -117,6 +117,17 @@ static int dev_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
 }
 static int dev_flush(efs_dev *d) { return FlushFileBuffers(((source *)d->ctx)->h) ? 0 : -1; }
 
+/* All worker I/O is relative to m->src, whose base and length are fixed by
+ * the broker's partition-layout scan. raw_io enforces those bounds. */
+static int broker_disk_io(void *ctx, int operation, uint64_t off, void *buf, uint32_t len)
+{
+    source *s = (source *)ctx;
+    if (operation == 0) return raw_io(s, off, buf, len, 0);
+    if (operation == 1) return raw_io(s, off, buf, len, 1);
+    if (operation == 2) return FlushFileBuffers(s->h) ? 0 : -1;
+    return -1;
+}
+
 /* Windows refuses raw writes underneath a mounted volume, even a RAW one. Lock and dismount
    any volume lying over the partition and keep it that way while we use the area. */
 static int lock_volumes(int disk, uint64_t base, uint64_t len, HANDLE *held)
@@ -297,7 +308,11 @@ static handle *new_handle(volume *m, const efs_node *n, const wchar_t *name)
 }
 
 /* the file behind this handle has been deleted and its inode may be in use again */
-static int stale(volume *m, const handle *h) { return h->epoch != efs_epoch(&m->v, h->ino); }
+static int stale(volume *m, const handle *h)
+{
+    uint32_t epoch;
+    return efs_remote_epoch(&m->worker, h->ino, &epoch) || h->epoch != epoch;
+}
 
 static NTSTATUS copy_security(volume *m, PSECURITY_DESCRIPTOR out, SIZE_T *size)
 {
@@ -316,8 +331,10 @@ static NTSTATUS op_volume_info(FSP_FILE_SYSTEM *fs, FSP_FSCTL_VOLUME_INFO *vi)
 {
     volume *m = VOL(fs);
     size_t n = wcslen(m->label);
-    uint64_t total, avail;
-    ENTER(m); efs_space(&m->v, &total, &avail); LEAVE(m);
+    uint64_t total = 0, avail = 0;
+    ENTER(m);
+    if (efs_remote_space(&m->worker, &total, &avail)) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
+    LEAVE(m);
     vi->TotalSize = total;
     vi->FreeSize = avail;
     vi->VolumeLabelLength = (UINT16)(n * sizeof(WCHAR));
@@ -368,7 +385,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     int r;
     (void)access; (void)attr; (void)sd; (void)alloc;
     ENTER(m);
-    r = m->closing ? EFS_DENIED : efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
+    r = m->closing ? EFS_DENIED : efs_remote_create(&m->worker, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
     if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
@@ -385,7 +402,7 @@ static NTSTATUS op_overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, BOOLEA
     int r;
     (void)attr; (void)replace; (void)alloc;
     ENTER(m);
-    r = h->locked || stale(m, h) ? EFS_DENIED : efs_truncate(&m->v, h->ino, 0);
+    r = h->locked || stale(m, h) ? EFS_DENIED : efs_remote_truncate(&m->worker, h->ino, 0);
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -398,7 +415,7 @@ static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
     (void)ctx;
     ENTER(m);
     if ((flags & FspCleanupDelete) && name) {
-        int r = efs_remove(&m->v, (const u16 *)name, wcslen(name));
+        int r = efs_remote_remove(&m->worker, (const u16 *)name, wcslen(name));
         if (r) logline(L"%ls: delete of %ls failed (%d)", m->letter, name, r);
     }
     LEAVE(m);
@@ -424,7 +441,7 @@ static NTSTATUS op_read(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, U
     uint32_t got = 0;
     int r;
     ENTER(m);
-    r = stale(m, h) ? EFS_DENIED : efs_read(&m->v, h->ino, off, buf, len, &got);
+    r = stale(m, h) ? EFS_DENIED : efs_remote_read(&m->worker, h->ino, off, buf, len, &got);
     LEAVE(m);
     if (r) return status(r);
     if (!got && len) return STATUS_END_OF_FILE;
@@ -440,14 +457,14 @@ static NTSTATUS op_write(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, 
     efs_stat st;
     int r;
     ENTER(m);
-    r = h->locked || stale(m, h) ? EFS_DENIED : efs_getattr(&m->v, h->ino, &st);
+    r = h->locked || stale(m, h) ? EFS_DENIED : efs_remote_getattr(&m->worker, h->ino, &st);
     if (!r) {
         if (to_end) off = st.size;
         if (constrained) {            /* paging I/O may not grow the file */
             if (off >= st.size) len = 0;
             else if (len > st.size - off) len = (ULONG)(st.size - off);
         }
-        r = efs_write(&m->v, h->ino, off, buf, len);
+        r = efs_remote_write(&m->worker, h->ino, off, buf, len);
     }
     if (!r) { *done = len; r = info(m, h->ino, fi); }
     LEAVE(m);
@@ -460,7 +477,7 @@ static NTSTATUS op_flush(FSP_FILE_SYSTEM *fs, PVOID ctx, FSP_FSCTL_FILE_INFO *fi
     handle *h = ctx;
     int r;
     ENTER(m);
-    r = efs_sync(&m->v);
+    r = efs_remote_sync(&m->worker);
     if (!r && h) r = stale(m, h) ? EFS_DENIED : info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -486,7 +503,7 @@ static NTSTATUS op_basic_info(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, UINT6
     ENTER(m);
     if (stale(m, h)) r = EFS_DENIED;
     else if (written && !h->locked)
-        r = efs_set_mtime(&m->v, h->ino, (int64_t)(written / 10000000u) - 11644473600LL);
+        r = efs_remote_set_mtime(&m->worker, h->ino, (int64_t)(written / 10000000u) - 11644473600LL);
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -500,9 +517,9 @@ static NTSTATUS op_file_size(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT64 size, BOOLEA
     efs_stat st;
     int r;
     ENTER(m);
-    r = stale(m, h) ? EFS_DENIED : efs_getattr(&m->v, h->ino, &st);
+    r = stale(m, h) ? EFS_DENIED : efs_remote_getattr(&m->worker, h->ino, &st);
     if (!r && (allocation ? size < st.size : size != st.size))
-        r = h->locked ? EFS_DENIED : efs_truncate(&m->v, h->ino, size);
+        r = h->locked ? EFS_DENIED : efs_remote_truncate(&m->worker, h->ino, size);
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -516,7 +533,7 @@ static NTSTATUS op_can_delete(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name)
     (void)ctx;
     ENTER(m);
     r = lookup(m, name, &n);
-    if (!r) r = efs_can_remove(&m->v, &n);
+    if (!r) r = efs_remote_can_remove(&m->worker, &n);
     LEAVE(m);
     return status(r);
 }
@@ -527,7 +544,7 @@ static NTSTATUS op_rename(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR from, PWSTR to, 
     int r;
     (void)ctx;
     ENTER(m);
-    r = efs_rename(&m->v, (const u16 *)from, wcslen(from), (const u16 *)to, wcslen(to), replace);
+    r = efs_remote_rename(&m->worker, (const u16 *)from, wcslen(from), (const u16 *)to, wcslen(to), replace);
     LEAVE(m);
     return status(r);
 }
@@ -543,26 +560,27 @@ static NTSTATUS op_read_dir(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR pattern, PWSTR
 {
     volume *m = VOL(fs);
     handle *h = ctx;
-    const efs_dir *d;
-    efs_node dir, child;
-    size_t i;
+    efs_worker_dir page;
     union { FSP_FSCTL_DIR_INFO d; UINT8 b[sizeof(FSP_FSCTL_DIR_INFO) + EFS_NAME * sizeof(WCHAR)]; } e;
+    uint32_t i;
+    int r;
     (void)pattern;
 
-    /* enough of a node for efs_child to resolve links found in this directory */
-    memset(&dir, 0, sizeof dir);
-    dir.ino = dir.entry = h->ino;
     ENTER(m);
-    if (stale(m, h) || !(d = efs_readdir(&m->v, h->ino))) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
-    for (i = marker ? efs_after(d, (const u16 *)marker, wcslen(marker)) : 0; i < d->n; i++) {
-        size_t n = efs_len(d->e[i].name);
+    if (stale(m, h)) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
+    r = efs_remote_dir_page(&m->worker, h->ino, (const u16 *)marker,
+                            marker ? wcslen(marker) : 0, &page);
+    if (r) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
+    for (i = 0; i < page.count; i++) {
+        size_t n = page.entry[i].name_len;
+        if (n >= EFS_NAME) continue;
         memset(&e, 0, sizeof e);
-        if (efs_child(&m->v, &dir, &d->e[i], &child) || info(m, child.ino, &e.d.FileInfo)) continue;
+        if (info_from_stat(page.entry[i].ino, &page.entry[i].st, &e.d.FileInfo)) continue;
         e.d.Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + n * sizeof(WCHAR));
-        memcpy(e.d.FileNameBuf, d->e[i].name, n * sizeof(WCHAR));
+        memcpy(e.d.FileNameBuf, page.entry[i].name, n * sizeof(WCHAR));
         if (!p_FspFileSystemAddDirInfo(&e.d, buf, len, done)) goto full;
     }
-    p_FspFileSystemAddDirInfo(NULL, buf, len, done);   /* end of directory */
+    if (!page.more) p_FspFileSystemAddDirInfo(NULL, buf, len, done);
 full:
     LEAVE(m);
     return STATUS_SUCCESS;
