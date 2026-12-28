@@ -977,8 +977,22 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
       r = io_channel_write_blk64(fs->io, 0, 1, zero); io_channel_set_blksize(fs->io, (int)fs->blocksize);
       if (r) goto fail; }
     if ((r = ext2fs_mkdir(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, 0))) goto fail;
-    fs->umask = 077;
+    /* Explicitly make the root and recovery directory accessible to everyone. */
+    {
+        struct ext2_inode in;
+        if (ext2fs_read_inode(fs, EXT2_ROOT_INO, &in)) goto fail;
+        in.i_mode = LINUX_S_IFDIR | 0777;
+        if (ext2fs_write_inode(fs, EXT2_ROOT_INO, &in)) goto fail;
+    }
+    fs->umask = 0;
     if ((r = ext2fs_mkdir(fs, EXT2_ROOT_INO, 0, "lost+found"))) goto fail;
+    if (ext2fs_lookup(fs, EXT2_ROOT_INO, "lost+found", 10, NULL, &i)) goto fail;
+    {
+        struct ext2_inode in;
+        if (ext2fs_read_inode(fs, i, &in)) goto fail;
+        in.i_mode = LINUX_S_IFDIR | 0777;
+        if (ext2fs_write_inode(fs, i, &in)) goto fail;
+    }
     for (i = EXT2_ROOT_INO + 1; i < EXT2_FIRST_INODE(fs->super); i++) ext2fs_inode_alloc_stats2(fs, i, +1, 0);
     ext2fs_inode_alloc_stats2(fs, EXT2_BAD_INO, +1, 0);
     if ((r = ext2fs_update_bb_inode(fs, NULL))) goto fail;
