@@ -1228,31 +1228,13 @@ static int run(int argc, wchar_t **argv)
     }
     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
     if (argc >= 2 && argc <= 7 && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
-    if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
-    if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
-        /* test mode: a disk image holding one file system, with the user's own rights */
-        source s = {0};
-        wchar_t sid[200];
-        LARGE_INTEGER size;
-        s.sector = 512;
-        s.h = CreateFileW(argv[2], allow_write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ,
-                          NULL, OPEN_EXISTING, 0, NULL);
-        if (s.h == INVALID_HANDLE_VALUE || !GetFileSizeEx(s.h, &size)) return 1;
-        s.len = (uint64_t)size.QuadPart;
-        if (!s.len || my_sid(sid, 200) || prepare(sid) || mount(&s, -1, argv[3], allow_write)) return 1;
-        wprintf(L"Mounted. Press Enter to unmount.\n");
-        getwchar();
-        unmount(&mounts[0], 1);
-        return 0;
-    }
     wprintf(L"ExtWindows - ext2/3/4 drive tool.\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
             L"  ExtWindows install [--all-users | --current-user]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
             L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
-            L"  ExtWindows create-image <file> <megabytes>\n"
-            L"  ExtWindows mount <image> <X:> [--read-only]\n  ExtWindows unmount <X:>\n");
+            L"  ExtWindows unmount <X:>\n");
     return 1;
 }
 
