@@ -143,6 +143,35 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     return ok ? 0 : -1;
 }
 
+/* Device-control queries use the same overlapped handle mode as raw I/O. */
+static BOOL disk_ioctl(HANDLE h, DWORD code, void *in, DWORD in_len,
+                       void *out, DWORD out_len, DWORD *transferred)
+{
+    OVERLAPPED ov;
+    HANDLE event;
+    DWORD got = 0, error;
+    BOOL ok;
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event) return FALSE;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = event;
+    ok = DeviceIoControl(h, code, in, in_len, out, out_len, &got, &ov);
+    if (!ok) {
+        error = GetLastError();
+        if (error != ERROR_IO_PENDING
+            || WaitForSingleObject(event, 120000) != WAIT_OBJECT_0
+            || !GetOverlappedResult(h, &ov, &got, FALSE)) {
+            CancelIoEx(h, &ov);
+            GetOverlappedResult(h, &ov, &got, TRUE);
+            CloseHandle(event);
+            return FALSE;
+        }
+    }
+    CloseHandle(event);
+    if (transferred) *transferred = got;
+    return TRUE;
+}
+
 static int raw_read(void *ctx, uint64_t off, void *buf, uint32_t len) { return raw_io(ctx, off, buf, len, 0); }
 
 static int dev_read(efs_dev *d, uint64_t off, void *buf, uint32_t len) { return raw_io(d->ctx, off, buf, len, 0); }
@@ -803,7 +832,7 @@ static HANDLE open_disk(int disk, int write, uint32_t *sector)
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     *sector = 512;
     if (h != INVALID_HANDLE_VALUE
-        && DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got, NULL)
+        && disk_ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got)
         && geo.BytesPerSector >= 512 && geo.BytesPerSector <= 4096) *sector = geo.BytesPerSector;
     return h;
 }
@@ -827,8 +856,8 @@ static int scan_linux_partitions(HANDLE disk, ext_vol *out, int max)
     DWORD got = 0, i;
     int count = 0;
     if (!layout) return 0;
-    if (!DeviceIoControl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
-                         layout, bytes, &got, NULL)) { free(layout); return 0; }
+    if (!disk_ioctl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
+                    layout, bytes, &got)) { free(layout); return 0; }
     for (i = 0; i < layout->PartitionCount && count < max; i++) {
         const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[i];
         uint64_t off, len;
