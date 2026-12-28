@@ -65,10 +65,10 @@ These commands require an administrator:
 
 ```console
 ExtWindows.exe list
-ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label]
+ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label] [-y]
 ```
 
-You must type `FORMAT` to confirm. Only partitions of Linux type are accepted. To give
+You must type `FORMAT` to confirm unless you explicitly pass `-y`. Only partitions of Linux type are accepted. To give
 an empty partition that type, use `diskpart` as administrator:
 
 ```text
