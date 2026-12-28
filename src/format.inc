@@ -152,68 +152,6 @@ static int interactive_format(void)
     return do_format(disk, number, type, "", 0);
 }
 
-/* Format the exact partition behind an ExtWindows drive-letter mount. */
-static int format_drive(const wchar_t *drive)
-{
-    int disk = -1, type = 0, matches = 0;
-    uint64_t base = 0;
-    DWORD i, number = 0;
-    uint32_t sector = 0;
-    wchar_t fs[16];
-    HANDLE h;
-    DRIVE_LAYOUT_INFORMATION_EX *l;
-    PARTITION_INFORMATION_EX *target = NULL;
-
-    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
-        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') {
-        wprintf(L"Invalid drive path.\n"); return 1;
-    }
-    if (!elevated()) {
-        SHELLEXECUTEINFOW se = {0};
-        wchar_t self[MAX_PATH], params[128];
-        DWORD code = 1;
-        if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return 1;
-        _snwprintf(params, 127, L"format-drive \"%ls\" --pause", drive);
-        params[127] = 0;
-        se.cbSize = sizeof se; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas";
-        se.lpFile = self; se.lpParameters = params; se.nShow = SW_SHOW;
-        if (!ShellExecuteExW(&se) || !se.hProcess) return 1;
-        WaitForSingleObject(se.hProcess, INFINITE);
-        GetExitCodeProcess(se.hProcess, &code);
-        CloseHandle(se.hProcess);
-        return (int)code;
-    }
-
-    if (request_format_target(drive, &disk, &base)) return 1;
-    h = open_disk(disk, 0, &sector);
-    if (h == INVALID_HANDLE_VALUE || !(l = layout(h))) {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        wprintf(L"Cannot read the partition layout for disk %d; formatting was cancelled.\n", disk);
-        return 1;
-    }
-    for (i = 0; i < l->PartitionCount; i++) {
-        PARTITION_INFORMATION_EX *p = &l->PartitionEntry[i];
-        if (p->PartitionNumber && p->PartitionLength.QuadPart
-            && (uint64_t)p->StartingOffset.QuadPart == base) {
-            target = p; matches++;
-        }
-    }
-    if (matches != 1 || !target || !is_linux(target)) {
-        wprintf(L"The selected drive does not resolve to exactly one Linux-type partition; formatting was cancelled.\n");
-        free(l); CloseHandle(h); return 1;
-    }
-    number = target->PartitionNumber;
-    wprintf(L"Selected %ls -> disk %d, partition %lu.\n", drive, disk, number);
-    free(l); CloseHandle(h);
-
-    wprintf(L"Filesystem (ext2, ext3, ext4): ");
-    if (wscanf(L"%15s", fs) != 1) return 1;
-    { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
-    type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
-    if (!type) { wprintf(L"Unknown filesystem type; formatting cancelled.\n"); return 1; }
-    return do_format(disk, number, type, "", 0);
-}
-
 /* relaunches itself elevated in its own console window when needed */
 static int list_or_format(int argc, wchar_t **argv)
 {
