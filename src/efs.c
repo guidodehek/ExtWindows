@@ -906,7 +906,7 @@ int efs_rename(efs *v, const u16 *from, size_t flen, const u16 *to, size_t tlen,
 static void format_stage(const char *name, time_t *previous)
 {
     time_t now = time(NULL);
-    fprintf(stderr, "[format] %s (previous stage: %lld s)\\n",
+    fprintf(stderr, "[format] %s (previous stage: %lld s)\n",
             name, (long long)(now - *previous));
     fflush(stderr);
     *previous = now;
@@ -1013,8 +1013,12 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
     for (i = EXT2_ROOT_INO + 1; i < EXT2_FIRST_INODE(fs->super); i++) ext2fs_inode_alloc_stats2(fs, i, +1, 0);
     ext2fs_inode_alloc_stats2(fs, EXT2_BAD_INO, +1, 0);
     if ((r = ext2fs_update_bb_inode(fs, NULL))) goto fail;
-    if (type >= 3 && (r = ext2fs_add_journal_inode(fs, ext2fs_default_journal_size(ext2fs_blocks_count(fs->super)), 0)))
-        goto fail;
+    if (type >= 3) {
+        format_stage("creating journal", &stage_time);
+        if ((r = ext2fs_add_journal_inode(fs, ext2fs_default_journal_size(ext2fs_blocks_count(fs->super)), 0)))
+            goto fail;
+    }
+    format_stage("finalizing filesystem metadata", &stage_time);
     ext2fs_mark_super_dirty(fs);
     if (ext2fs_close_free(&fs)) goto fail;
     return dev->write_failed ? EFS_IO : EFS_OK;
