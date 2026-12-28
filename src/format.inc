@@ -133,21 +133,30 @@ out:
 
 static int interactive_format(void)
 {
-    wchar_t fs[16], label_w[64] = {0};
+    wchar_t fs[64], label_w[64] = {0};
     char label[64] = {0};
     int disk, type, label_bytes;
     unsigned number;
-    size_t label_len;
+    size_t fs_len, label_len;
     wprintf(L"Select the partition to format. Only Linux-type partitions are eligible.\n\n");
     list_partitions();
     wprintf(L"\nDisk number: ");
     if (wscanf(L"%d", &disk) != 1 || disk < 0 || disk > 31) return 1;
     wprintf(L"Partition number: ");
     if (wscanf(L"%u", &number) != 1 || !number) return 1;
-    wprintf(L"Filesystem (ext2, ext3, ext4): ");
-    if (wscanf(L"%15s", fs) != 1) return 1;
-    /* wscanf leaves the Enter key newline pending. Consume it before line input. */
+    /* Consume the newline left by wscanf so the filesystem can be read as a full line. */
     { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
+    wprintf(L"Filesystem (ext2, ext3, ext4) [ext4]: ");
+    if (!fgetws(fs, sizeof fs / sizeof fs[0], stdin)) return 1;
+    fs_len = wcscspn(fs, L"\r\n");
+    if (fs[fs_len]) fs[fs_len] = 0;
+    else if (fs_len == sizeof fs / sizeof fs[0] - 1 && !feof(stdin)) {
+        int ch;
+        while ((ch = getwchar()) != L'\n' && ch != WEOF) { }
+        wprintf(L"Filesystem entry is too long.\n");
+        return 1;
+    }
+    if (!fs[0]) wcscpy(fs, L"ext4");
     type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
     if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
 
