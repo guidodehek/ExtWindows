@@ -10,9 +10,10 @@
 #   - Temp dirs pinned to /tmp: MSYS2 binutils >= 2.47 ar.exe has been seen
 #     dying with "ar.exe: stdout: Invalid argument" when its temporary files
 #     land on the CI workspace mount.
-#   - _WIN32_WINNT is raised to 0x0601 (Windows 7): mingw-w64 headers default
-#     it to an XP-era value, which hides declarations such as
-#     RRF_SUBKEY_WOW6432KEY in winreg.h.
+#   - _WIN32_WINNT is raised to 0x0A00 (Windows 10): RRF_SUBKEY_WOW6432KEY in
+#     winreg.h is guarded by _WIN32_WINNT >= _WIN32_WINNT_WINTHRESHOLD (0x0A00),
+#     not 0x0600. The flag itself is only honored on Windows 10+; older
+#     versions ignore it.
 #   - Pass V=1 for full command lines when debugging.
 set -eu
 cd "$(dirname "$0")"
@@ -45,7 +46,7 @@ test -f "$W/lib/libcom_err.a"
 mkdir -p dist
 echo "+ ${CC:-x86_64-w64-mingw32-gcc} -> dist/ExtWindows.exe"
 ${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \
-  -D_WIN32_WINNT=0x0601 \
+  -D_WIN32_WINNT=0x0A00 \
   -Ithird_party -Isrc -I"$W/lib" -I"$E2SRC/lib" -o dist/ExtWindows.exe src/main.c src/efs.c src/jnl.c src/ext.c \
   "$W/lib/libext2fs.a" "$W/lib/libcom_err.a" -ladvapi32 -lshell32 -lole32 -luuid -luser32 -lws2_32 -lpthread
 
