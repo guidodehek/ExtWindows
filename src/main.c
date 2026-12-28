@@ -1031,7 +1031,7 @@ static int update_path(int install, const wchar_t *dir)
         n = (size_t)(q - p);
         if (n >= sizeof item / sizeof item[0]) n = sizeof item / sizeof item[0] - 1;
         wmemcpy(item, p, n); item[n] = 0;
-        while (n && (item[n - 1] == L' ' || item[n - 1] == L'\\')) item[--n] = 0;
+        while (n && item[n - 1] == L' ') item[--n] = 0;
         if (!_wcsicmp(item, dir)) { found = 1; if (!install) continue; }
         if (!n) continue;
         if (used) next[used++] = L';';
