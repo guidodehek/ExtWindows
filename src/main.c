@@ -1006,6 +1006,57 @@ static int stop_service(SC_HANDLE s)
     return rc;
 }
 
+/* Add/remove the installed command directory from the machine PATH. */
+static int update_path(int install, const wchar_t *dir)
+{
+    HKEY key;
+    wchar_t path[8192], next[8192], *p, *q;
+    DWORD type = REG_EXPAND_SZ, bytes = sizeof path, used = 0;
+    int found = 0;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+        0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (r != ERROR_SUCCESS) return 1;
+    r = RegQueryValueExW(key, L"Path", NULL, &type, (BYTE *)path, &bytes);
+    if (r != ERROR_SUCCESS || bytes < sizeof(wchar_t) || bytes > sizeof path) {
+        RegCloseKey(key); return 1;
+    }
+    path[(bytes / sizeof(wchar_t)) - 1] = 0;
+    next[0] = 0;
+    for (p = path; *p; p = *q ? q + 1 : q) {
+        wchar_t item[1024];
+        size_t n;
+        q = wcschr(p, L';');
+        if (!q) q = p + wcslen(p);
+        n = (size_t)(q - p);
+        if (n >= sizeof item / sizeof item[0]) n = sizeof item / sizeof item[0] - 1;
+        wmemcpy(item, p, n); item[n] = 0;
+        while (n && (item[n - 1] == L' ' || item[n - 1] == L'\\')) item[--n] = 0;
+        if (!_wcsicmp(item, dir)) { found = 1; if (!install) continue; }
+        if (!n) continue;
+        if (used) next[used++] = L';';
+        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
+        wmemcpy(next + used, item, n); used += (DWORD)n; next[used] = 0;
+        if (!*q) break;
+    }
+    if (install && !found) {
+        size_t n = wcslen(dir);
+        if (used && used + 1 < sizeof next / sizeof next[0]) next[used++] = L';';
+        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
+        wcscpy(next + used, dir);
+    }
+    r = RegSetValueExW(key, L"Path", 0, type, (const BYTE *)next,
+                       (DWORD)((wcslen(next) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (r == ERROR_SUCCESS) {
+        DWORD_PTR ignored;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
+                            SMTO_ABORTIFHUNG, 5000, &ignored);
+        return 0;
+    }
+    return 1;
+}
+
 static int setup(int install, const wchar_t *reader)
 {
     wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], *programs = NULL;
@@ -1075,6 +1126,7 @@ static int setup(int install, const wchar_t *reader)
             && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
     } else if (s && DeleteService(s)) {
         explorer_menu(0, exe);
+        if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
         rc = 0;
     }
