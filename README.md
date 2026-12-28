@@ -4,7 +4,7 @@ Mount ext2/ext3/ext4 partitions in Windows Explorer as drive letters, using WinF
 and libext2fs.
 
 > **Warning:** Writing and formatting have **not** been tested on every device.
-> Back up anything important and test with a disk image or spare USB device first.
+> Back up anything important and test on a spare USB device before relying on important data.
 
 ## Requirements
 
@@ -16,13 +16,6 @@ with the instructions in [Source and licence](#source-and-licence), then run the
 from the `dist` directory. After installation, the installer adds the installed
 `ExtWindows.exe` directory to the system PATH, so new Command Prompt windows can run
 `ExtWindows` from any working directory. Open a new terminal after installing.
-
-## Try it on an image first
-
-```console
-ExtWindows.exe create-image C:\test\linux.img 512
-ExtWindows.exe mount C:\test\linux.img X:
-```
 
 ## Install
 
@@ -41,6 +34,10 @@ ExtWindows.exe uninstall
 By default all interactive users can access the mounted drives. Use `--current-user` to
 restrict the mounted-drive ACL to the installing account. The `--all-users` option is
 also accepted explicitly.
+
+Automatic mounting is performed by the ExtWindows service when Linux partitions are
+detected. There is no manual image-mount command; use **Unmount** in the drive context
+menu or `ExtWindows.exe unmount L:` to disconnect an ExtWindows drive.
 
 The executable's Windows version information identifies `guidodehek` as its company.
 This metadata is not a digital signature; Windows UAC will continue to show an unknown
