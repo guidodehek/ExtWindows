@@ -184,7 +184,7 @@ static int list_or_format(int argc, wchar_t **argv)
         return (int)code;
     }
     if (!format) {
-        if (argc == 2) return interactive_format();
+        if (argc == 2 && !wcscmp(argv[1], L"format")) return interactive_format();
         list_partitions();
         return 0;
     }
