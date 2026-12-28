@@ -51,6 +51,18 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  broker-range-tests:
+    name: Test privileged broker I/O boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Compile and run range tests
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -Isrc \
+            tests/test_broker_ranges.c -o "$RUNNER_TEMP/test-broker-ranges"
+          "$RUNNER_TEMP/test-broker-ranges"
+
   parser-fuzz:
     name: Fuzz ext filesystem parser
     runs-on: ubuntu-latest
