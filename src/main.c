@@ -1421,6 +1421,8 @@ done:
 static int run(int argc, wchar_t **argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (argc == 3 && !wcscmp(argv[1], L"efs-worker"))
+        return efs_worker_main(argv[2]);
     if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) {
         if (argc > 1 && !wcscmp(argv[1], L"install")) {
             wprintf(L"Install does not support --read-only. Use --all-users (default) or --current-user.\n");
