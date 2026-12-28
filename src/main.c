@@ -995,7 +995,7 @@ static void rescan(void)
                 if (!mounts[i].used || mounts[i].disk != disk || mounts[i].base != part.base) continue;
                 same = &mounts[i];
                 if (mounts[i].src.len == part.len
-                    && !efs_remote_uuid(&mounts[i].worker, uuid)
+                    && !broker_read_uuid(&mounts[i].src, uuid)
                     && !memcmp(mounts[i].uuid, uuid, sizeof uuid))
                     have = &mounts[i];
                 break;
