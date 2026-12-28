@@ -19,7 +19,7 @@
 #define EW_IO_CHUNK (256u * 1024u)
 #define EW_IPC_TIMEOUT_MS 120000u
 
-enum { EW_CMD = 1, EW_RESULT, EW_IO_READ, EW_IO_WRITE, EW_IO_FLUSH, EW_IO_RESULT };
+enum { EW_CMD = 1, EW_RESULT, EW_IO_READ, EW_IO_WRITE, EW_IO_FLUSH, EW_IO_RESULT, EW_HELLO };
 enum {
     EW_OPEN = 1, EW_SHUTDOWN, EW_SYNC, EW_SPACE, EW_GETATTR, EW_EPOCH,
     EW_LOOKUP, EW_LOCKED, EW_READ, EW_WRITE, EW_TRUNCATE, EW_SET_MTIME,
@@ -318,6 +318,8 @@ int efs_worker_main(const wchar_t *pipe_name)
         if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) { CloseHandle(pipe); return 1; }
     }
     channel.pipe = pipe;
+    /* Send a first frame so the broker can impersonate and verify this pipe client. */
+    if (ew_write_frame(pipe, EW_HELLO, NULL, 0)) { CloseHandle(pipe); return 1; }
     memset(&dev, 0, sizeof dev);
     dev.read = ew_dev_read; dev.write = ew_dev_write; dev.flush = ew_dev_flush; dev.ctx = &channel;
 
@@ -666,7 +668,18 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
         }
         CloseHandle(event);
     }
-    if (!connected || !ew_pipe_client_is_worker(r->pipe, pi.dwProcessId, local_sid)) goto fail;
+    if (!connected) goto fail;
+    {
+        DWORD hello_type = 0, hello_size = 0;
+        BYTE *hello_body = NULL;
+        if (ew_read_frame(r->pipe, &hello_type, &hello_body, &hello_size)
+            || hello_type != EW_HELLO || hello_size != 0) {
+            free(hello_body);
+            goto fail;
+        }
+        free(hello_body);
+    }
+    if (!ew_pipe_client_is_worker(r->pipe, pi.dwProcessId, local_sid)) goto fail;
     mode = PIPE_READMODE_BYTE | PIPE_WAIT;
     if (!SetNamedPipeHandleState(r->pipe, &mode, NULL, NULL)) goto fail;
 
