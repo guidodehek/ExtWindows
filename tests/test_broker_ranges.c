@@ -27,7 +27,7 @@ int main(void)
     const uint64_t length = 8u * 1024u * 1024u;
 
     valid(base, length, 512, 0, 1, 0, 0, base, 0, 512);
-    valid(base, length, 512, 511, 2, 0, 0, base, 511, 512);
+    valid(base, length, 512, 511, 2, 0, 0, base, 511, 1024);
     valid(base, length, 4096, 4095, 2, 0, 0, base, 4095, 8192);
     valid(base, length, 4096, length - 4096, 4096, 1, 1,
           base + length - 4096, 0, 4096);
