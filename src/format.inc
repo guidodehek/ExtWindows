@@ -22,7 +22,7 @@ static DRIVE_LAYOUT_INFORMATION_EX *layout(HANDLE h)
 {
     DWORD size = sizeof(DRIVE_LAYOUT_INFORMATION_EX) + 128 * sizeof(PARTITION_INFORMATION_EX), got;
     DRIVE_LAYOUT_INFORMATION_EX *l = malloc(size);
-    if (l && DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, l, size, &got, NULL)) return l;
+    if (l && disk_ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, l, size, &got)) return l;
     free(l);
     return NULL;
 }
