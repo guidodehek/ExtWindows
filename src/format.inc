@@ -163,9 +163,9 @@ static int format_drive(const wchar_t *drive)
     DRIVE_LAYOUT_INFORMATION_EX *l;
     PARTITION_INFORMATION_EX *target = NULL;
 
-    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\\\' || drive[2] == L'/')))
+    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
         || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') {
-        wprintf(L"Invalid drive path.\\n"); return 1;
+        wprintf(L"Invalid drive path.\n"); return 1;
     }
     if (!elevated()) {
         SHELLEXECUTEINFOW se = {0};
@@ -187,7 +187,7 @@ static int format_drive(const wchar_t *drive)
     h = open_disk(disk, 0, &sector);
     if (h == INVALID_HANDLE_VALUE || !(l = layout(h))) {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        wprintf(L"Cannot read the partition layout for disk %d; formatting was cancelled.\\n", disk);
+        wprintf(L"Cannot read the partition layout for disk %d; formatting was cancelled.\n", disk);
         return 1;
     }
     for (i = 0; i < l->PartitionCount; i++) {
@@ -198,18 +198,18 @@ static int format_drive(const wchar_t *drive)
         }
     }
     if (matches != 1 || !target || !is_linux(target)) {
-        wprintf(L"The selected drive does not resolve to exactly one Linux-type partition; formatting was cancelled.\\n");
+        wprintf(L"The selected drive does not resolve to exactly one Linux-type partition; formatting was cancelled.\n");
         free(l); CloseHandle(h); return 1;
     }
     number = target->PartitionNumber;
-    wprintf(L"Selected %ls -> disk %d, partition %lu.\\n", drive, disk, number);
+    wprintf(L"Selected %ls -> disk %d, partition %lu.\n", drive, disk, number);
     free(l); CloseHandle(h);
 
     wprintf(L"Filesystem (ext2, ext3, ext4): ");
     if (wscanf(L"%15s", fs) != 1) return 1;
-    { int ch; while ((ch = getwchar()) != L'\\n' && ch != WEOF) { } }
+    { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
     type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
-    if (!type) { wprintf(L"Unknown filesystem type; formatting cancelled.\\n"); return 1; }
+    if (!type) { wprintf(L"Unknown filesystem type; formatting cancelled.\n"); return 1; }
     return do_format(disk, number, type, "", 0);
 }
 
