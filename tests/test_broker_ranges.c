@@ -31,10 +31,12 @@ int main(void)
     valid(base, length, 4096, 4095, 2, 0, 0, base, 4095, 8192);
     valid(base, length, 4096, length - 4096, 4096, 1, 1,
           base + length - 4096, 0, 4096);
+    valid(base, length, 4096, length - 1, 1, 0, 0,
+          base + length - 4096, 4095, 4096);
     valid(0, 0, 512, 123, 17, 0, 0, 0, 123, 512);
 
     /* A logical range may fit while its physical-sector RMW would cross the edge. */
-    invalid(base, length, 4096, length - 1, 1, 0, 0);
+    invalid(base, length - 1, 4096, length - 2, 1, 0, 0);
     invalid(base, length, 512, length, 1, 0, 0);
     invalid(base, length, 512, UINT64_MAX, 8, 0, 0);
     invalid(UINT64_MAX - 100, 0, 512, 90, 20, 0, 0);
