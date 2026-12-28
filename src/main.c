@@ -934,11 +934,15 @@ static int explorer_menu(int install, const wchar_t *exe)
 
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
+    /* A cascading-menu anchor must have an explicitly empty default value;
+       otherwise Explorer treats it as an ordinary verb and tries to open it. */
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
+    if (r == ERROR_SUCCESS)
+        r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return 1;
 
-    /* Use the nested-key form instead of CommandStore/SubCommands, and do not
+    /* Use the documented ExtendedSubCommandsKey subkey layout, and do not
        apply a shell-property filter: Explorer versions differ in their volume
        property reporting for WinFsp-mounted drives. */
     if (menu_subcommand(root, L"Version", L"Version", exe, L"version")
