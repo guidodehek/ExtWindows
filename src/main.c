@@ -877,21 +877,23 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
-static int menu_item(const wchar_t *base, const wchar_t *name, const wchar_t *label,
-                        const wchar_t *exe, const wchar_t *args)
+static int menu_store_item(const wchar_t *name, const wchar_t *label,
+                           const wchar_t *exe, const wchar_t *args)
 {
     HKEY key;
     wchar_t path[256], command[MAX_PATH + 80];
     LONG r;
-    _snwprintf(path, 255, L"%ls\\shell\\%ls", base, name); path[255] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    _snwprintf(path, 255, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\%ls", name);
+    path[255] = 0;
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
-    _snwprintf(path, 255, L"%ls\\shell\\%ls\\command", base, name); path[255] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    wcscpy(path + wcslen(path), L"\\command");
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" %ls", exe, args); command[MAX_PATH + 79] = 0;
+    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" %ls", exe, args);
+    command[MAX_PATH + 79] = 0;
     RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
     return 0;
@@ -904,20 +906,27 @@ static int explorer_menu(int install, const wchar_t *exe)
     LONG r;
     if (!install) {
         RegDeleteTreeW(HKEY_CURRENT_USER, root);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Format");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Unmount");
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
         return 0;
     }
     r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
-    RegSetValueExW(key, L"SubCommands", 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
+    RegSetValueExW(key, L"SubCommands", 0, REG_SZ,
+                   (const BYTE *)L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount",
+                   sizeof(L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount"));
     RegSetValueExW(key, L"AppliesTo", 0, REG_SZ,
                    (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"",
                    sizeof(L"System.Volume.FileSystem:=\"ext4\""));
     RegCloseKey(key);
-    if (menu_item(root, L"Version", L"Version", exe, L"version")
-        || menu_item(root, L"Unmount", L"Unmount", exe, L"unmount \"%1\"")
-        || menu_item(root, L"Format", L"Format...", exe, L"format"))
+    if (menu_store_item(L"ExtWindows.Version", L"Version", exe, L"version")
+        || menu_store_item(L"ExtWindows.Format", L"Format...", exe, L"format")
+        || menu_store_item(L"ExtWindows.Unmount", L"Unmount", exe, L"unmount \"%1\""))
         return 1;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 0;
@@ -1124,6 +1133,7 @@ static int setup(int install, const wchar_t *reader)
         if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,
                                       NULL, NULL, NULL, NULL, NULL, NULL)
             && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
+            if (!rc && update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
     } else if (s && DeleteService(s)) {
         explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
@@ -1167,7 +1177,7 @@ static int run(int argc, wchar_t **argv)
         wprintf(L"ExtWindows %hs\nChecking GitHub releases...\n", EXTWINDOWS_VERSION);
         return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
     }
-    if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
+    if (argc == 1 || (argc == 2 && !wcscmp(argv[1], L"list"))) return list_or_format(argc, argv);
     if (argc >= 2 && argc <= 7 && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
     if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
