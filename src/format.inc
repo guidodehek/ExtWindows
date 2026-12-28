@@ -118,6 +118,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     nlocks = lock_volumes(disk, s.base, s.len, locks);
     if (nlocks < 0) { nlocks = 0; wprintf(L"The partition is in use. Close programs using it.\n"); }
     else {
+        s.write_allowed = 1;
         dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
         wprintf(L"Formatting...\n");
         rc = efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
