@@ -40,6 +40,10 @@ By default all interactive users can access the mounted drives, and the Explorer
 registered machine-wide. Use `--current-user` to restrict the mounted-drive ACL to the
 installing account. The older `--all-users` option remains accepted.
 
+The executable's Windows version information identifies `guidodehek` as its company.
+This metadata is not a digital signature; Windows UAC will continue to show an unknown
+publisher until the executable is signed with a trusted Authenticode certificate.
+
 When ExtWindows mounts a partition that Windows has exposed as a raw drive letter
 (for example `D:`), it attempts to remove that raw drive-letter mount point while the
 ExtWindows mount is active. The underlying volume/device is not deleted. The original
