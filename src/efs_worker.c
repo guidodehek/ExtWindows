@@ -142,6 +142,7 @@ static int ew_rpc(efs_remote *r, DWORD op, const void *input, DWORD input_size,
         ew_io_reply ir;
         if (ew_read_frame(r->pipe, &type, &body, &size)) goto done;
         if (type == EW_RESULT) {
+            if (size < sizeof(int32_t)) goto done;
             *output = body; *output_size = size; body = NULL; rc = 0;
             break;
         }
@@ -427,6 +428,7 @@ int efs_worker_main(const wchar_t *pipe_name)
             tmp = (BYTE *)malloc(sizeof h + q.len);
             if (!tmp) break;
             rc = opened ? efs_read(&fs, q.ino, q.off, tmp + sizeof h, q.len, &done) : EFS_IO;
+            if (done > q.len) { free(tmp); rc = EFS_IO; break; }
             h.rc = rc; h.done = done;
             memcpy(tmp, &h, sizeof h);
             if (!rc) { out = tmp; outn = sizeof h + done; } else free(tmp);
@@ -582,16 +584,25 @@ static int ew_pipe_client_is_worker(HANDLE pipe, DWORD expected_pid, PSID local_
     ULONG pid = 0;
     HANDLE token = NULL;
     TOKEN_USER *user = NULL;
-    DWORD needed = 0;
+    DWORD needed = 0, il_size = 0;
+    TOKEN_MANDATORY_LABEL *integrity = NULL;
     int ok = 0;
     if (!GetNamedPipeClientProcessId(pipe, &pid) || pid != expected_pid) return 0;
     if (!ImpersonateNamedPipeClient(pipe)) return 0;
     if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
         GetTokenInformation(token, TokenUser, NULL, 0, &needed);
         if (needed && (user = (TOKEN_USER *)malloc(needed))
-            && GetTokenInformation(token, TokenUser, user, needed, &needed))
-            ok = EqualSid(user->User.Sid, local_service_sid) && IsTokenRestricted(token);
+            && GetTokenInformation(token, TokenUser, user, needed, &needed)
+            && EqualSid(user->User.Sid, local_service_sid) && IsTokenRestricted(token)) {
+            GetTokenInformation(token, TokenIntegrityLevel, NULL, 0, &il_size);
+            if (il_size && (integrity = (TOKEN_MANDATORY_LABEL *)malloc(il_size))
+                && GetTokenInformation(token, TokenIntegrityLevel, integrity, il_size, &il_size)) {
+                UCHAR count = *GetSidSubAuthorityCount(integrity->Label.Sid);
+                ok = count && *GetSidSubAuthority(integrity->Label.Sid, count - 1) == SECURITY_MANDATORY_LOW_RID;
+            }
+        }
     }
+    free(integrity);
     free(user);
     if (token) CloseHandle(token);
     RevertToSelf();
