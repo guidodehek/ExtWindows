@@ -657,9 +657,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 
     if (!LogonUserW(L"LocalService", L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE,
                     LOGON32_PROVIDER_DEFAULT, &logon)) goto fail;
-    restrict_sid.Sid = local_sid;
-    restrict_sid.Attributes = 0;
-    /* Keep read access to normal Windows binaries and libraries while
+    /* Keep read access to standard Windows binaries and libraries while
        requiring both the LocalService and ordinary-user ACL checks. */
     restrict_sids[0].Sid = local_sid;
     restrict_sids[0].Attributes = 0;
