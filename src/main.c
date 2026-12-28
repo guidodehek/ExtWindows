@@ -877,41 +877,48 @@ static int request_unmount(const wchar_t *drive)
     return 0;
 }
 
-static int explorer_menu(int install, const wchar_t *exe)
+static int menu_item(const wchar_t *base, const wchar_t *name, const wchar_t *label,
+                        const wchar_t *exe, const wchar_t *args)
 {
     HKEY key;
-    wchar_t command[MAX_PATH + 80];
+    wchar_t path[256], command[MAX_PATH + 80];
     LONG r;
-    const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount";
-    const wchar_t *about = L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion";
+    _snwprintf(path, 255, L"%ls\\shell\\%ls", base, name); path[255] = 0;
+    r = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    _snwprintf(path, 255, L"%ls\\shell\\%ls\\command", base, name); path[255] = 0;
+    r = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" %ls", exe, args); command[MAX_PATH + 79] = 0;
+    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return 0;
+}
+
+static int explorer_menu(int install, const wchar_t *exe)
+{
+    const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindows";
+    HKEY key;
+    LONG r;
     if (!install) {
         RegDeleteTreeW(HKEY_CURRENT_USER, root);
-        RegDeleteTreeW(HKEY_CURRENT_USER, about);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
         return 0;
     }
     r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Unmount with ExtWindows", sizeof(L"Unmount with ExtWindows"));
-    RegSetValueExW(key, L"AppliesTo", 0, REG_SZ, (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"", sizeof(L"System.Volume.FileSystem:=\"ext4\""));
+    RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
+    RegSetValueExW(key, L"SubCommands", 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
+    RegSetValueExW(key, L"AppliesTo", 0, REG_SZ,
+                   (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"",
+                   sizeof(L"System.Volume.FileSystem:=\"ext4\""));
     RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" unmount \"%%1\"", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount\\command",
-                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" check-updates", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, about, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"ExtWindows version / Check for updates", sizeof(L"ExtWindows version / Check for updates"));
-    RegCloseKey(key);
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion\\command",
-                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
+    if (menu_item(root, L"Version", L"Version", exe, L"version")
+        || menu_item(root, L"Unmount", L"Unmount", exe, L"unmount \"%1\"")
+        || menu_item(root, L"Format", L"Format...", exe, L"format"))
+        return 1;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 0;
 }
@@ -1101,11 +1108,11 @@ static int run(int argc, wchar_t **argv)
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
     if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
-        wprintf(L"ExtWindows %hs\\n", EXTWINDOWS_VERSION);
+        wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
     }
     if (argc == 2 && !wcscmp(argv[1], L"check-updates")) {
-        wprintf(L"ExtWindows %hs\\nChecking GitHub releases...\\n", EXTWINDOWS_VERSION);
+        wprintf(L"ExtWindows %hs\nChecking GitHub releases...\n", EXTWINDOWS_VERSION);
         return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
     }
     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
@@ -1127,12 +1134,12 @@ static int run(int argc, wchar_t **argv)
         unmount(&mounts[0], 1);
         return 0;
     }
-    wprintf(L"ExtWindows 0.4 - ext2/3/4 drive letters\n"
+    wprintf(L"ExtWindows %hs - ext2/3/4 drive letters\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
             L"  ExtWindows install [--all-users] [--read-only]\n  ExtWindows uninstall\n"
-            L"  ExtWindows list                               (administrator)\n"
-            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label]   (administrator)\n"
+            L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
+            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
             L"  ExtWindows create-image <file> <megabytes>\n"
             L"  ExtWindows mount <image> <X:> [--read-only]\n  ExtWindows unmount <X:>\n");
     return 1;
