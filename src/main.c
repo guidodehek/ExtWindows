@@ -17,6 +17,7 @@
 #include <conio.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <wchar.h>
 #include "efs.h"
 #include "ext.h"
@@ -76,7 +77,7 @@ static void logline(const wchar_t *fmt, ...)
 /* ---- disks ---- */
 
 #define MAX_LOCKS 8
-typedef struct { HANDLE h; uint32_t sector; uint64_t base, len; int write_allowed; } source;
+typedef struct { HANDLE h; uint32_t sector; uint64_t base, len, disk_len; int write_allowed; } source;
 
 /* Raw disk handles are opened for overlapped I/O. Every worker request is
  * partition-relative; even sector-rounded read/modify/write spans are kept
@@ -124,6 +125,9 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     if (!len) return 0;
     if (broker_io_range(s->base, s->len, s->sector, off, len,
                         write, s->write_allowed, &span)) return -1;
+    /* Independently cap the partition-derived span to the physical device. */
+    if (!s->disk_len || span.disk_offset > s->disk_len
+        || span.span > s->disk_len - span.disk_offset) return -1;
     if (!(tmp = (uint8_t *)VirtualAlloc(NULL, span.span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
     if (!write || span.buffer_offset || span.span != len)
         ok = !raw_transfer(s->h, span.disk_offset, tmp, span.span, 0);
@@ -721,7 +725,9 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     int i, letter, volume_lock_initialized = 0, rc;
     NTSTATUS r;
 
-    if (!src->len || src->base % src->sector || src->len % src->sector) return -1;
+    if (!src->len || !src->disk_len || src->base > src->disk_len
+        || src->len > src->disk_len - src->base
+        || src->base % src->sector || src->len % src->sector) return -1;
     for (i = 0; i < MAX_MOUNTS && !m; i++) if (!mounts[i].used) m = &mounts[i];
     if (!m) return -1;
     memset(m, 0, sizeof *m);
@@ -830,19 +836,28 @@ static void sync_all(void)
     }
 }
 
-static HANDLE open_disk(int disk, int write, uint32_t *sector)
+static HANDLE open_disk(int disk, int write, uint32_t *sector, uint64_t *disk_len)
 {
     wchar_t path[64];
     DISK_GEOMETRY geo;
+    GET_LENGTH_INFORMATION length;
     DWORD got;
     HANDLE h;
     _snwprintf(path, 64, L"\\\\.\\PhysicalDrive%d", disk);
     h = CreateFileW(path, write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-    *sector = 512;
-    if (h != INVALID_HANDLE_VALUE
-        && disk_ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got)
-        && geo.BytesPerSector >= 512 && geo.BytesPerSector <= 4096) *sector = geo.BytesPerSector;
+    *sector = 0;
+    *disk_len = 0;
+    if (h == INVALID_HANDLE_VALUE) return h;
+    if (!disk_ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got)
+        || geo.BytesPerSector < 512 || geo.BytesPerSector > 4096
+        || !disk_ioctl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &length, sizeof length, &got)
+        || length.Length.QuadPart <= 0) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    *sector = geo.BytesPerSector;
+    *disk_len = (uint64_t)length.Length.QuadPart;
     return h;
 }
 
@@ -858,25 +873,63 @@ static int linux_partition(const PARTITION_INFORMATION_EX *p)
         && IsEqualGUID(&p->Gpt.PartitionType, &linux_partition_guid);
 }
 
-static int scan_linux_partitions(HANDLE disk, ext_vol *out, int max)
+static int scan_linux_partitions(HANDLE disk, uint64_t disk_len, ext_vol *out, int max)
 {
-    DWORD bytes = sizeof(DRIVE_LAYOUT_INFORMATION_EX) + 256 * sizeof(PARTITION_INFORMATION_EX);
+    const DWORD capacity = 256;
+    DWORD bytes = (DWORD)(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+                          + capacity * sizeof(PARTITION_INFORMATION_EX));
     DRIVE_LAYOUT_INFORMATION_EX *layout = (DRIVE_LAYOUT_INFORMATION_EX *)malloc(bytes);
-    DWORD got = 0, i;
+    uint64_t starts[256], ends[256];
+    BYTE valid[256] = {0};
+    DWORD got = 0, i, j;
     int count = 0;
-    if (!layout) return 0;
+    if (!layout || !disk_len) { free(layout); return 0; }
     if (!disk_ioctl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
-                    layout, bytes, &got)) { free(layout); return 0; }
-    for (i = 0; i < layout->PartitionCount && count < max; i++) {
+                    layout, bytes, &got)
+        || got < offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+        || layout->PartitionCount > capacity
+        || layout->PartitionCount >
+           (got - offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)) / sizeof(PARTITION_INFORMATION_EX)) {
+        free(layout);
+        return 0;
+    }
+
+    /* Validate every partition extent against the real device size before
+       considering any Linux candidate. An invalid layout fails closed. */
+    for (i = 0; i < layout->PartitionCount; i++) {
         const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[i];
         uint64_t off, len;
-        if (!p->PartitionNumber || !p->PartitionLength.QuadPart || !linux_partition(p)
-            || p->StartingOffset.QuadPart < 0 || p->PartitionLength.QuadPart < 0) continue;
+        if (!p->PartitionNumber) continue;
+        if (p->StartingOffset.QuadPart < 0 || p->PartitionLength.QuadPart <= 0) {
+            free(layout);
+            return 0;
+        }
         off = (uint64_t)p->StartingOffset.QuadPart;
         len = (uint64_t)p->PartitionLength.QuadPart;
-        if (!len || off > UINT64_MAX - len) continue;
+        if (off > disk_len || len > disk_len - off) {
+            free(layout);
+            return 0;
+        }
+        starts[i] = off;
+        ends[i] = off + len;
+        valid[i] = 1;
+    }
+
+    for (i = 0; i < layout->PartitionCount && count < max; i++) {
+        const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[i];
+        int overlap = 0;
+        if (!valid[i] || !linux_partition(p)) continue;
+        /* Never give a worker an extent aliased by another partition entry. */
+        for (j = 0; j < layout->PartitionCount; j++)
+            if (i != j && valid[j] && starts[i] < ends[j] && starts[j] < ends[i]) {
+                overlap = 1;
+                break;
+            }
+        if (overlap) continue;
         memset(&out[count], 0, sizeof out[count]);
-        out[count].off = off; out[count].len = len; out[count].part = (int)p->PartitionNumber;
+        out[count].off = starts[i];
+        out[count].len = ends[i] - starts[i];
+        out[count].part = (int)p->PartitionNumber;
         count++;
     }
     free(layout);
@@ -895,11 +948,14 @@ static void rescan(void)
     for (disk = 0; disk < 32; disk++) {
         source whole = {0};
         int can_write = allow_write;
-        whole.h = open_disk(disk, can_write, &whole.sector);
-        if (whole.h == INVALID_HANDLE_VALUE && can_write) { can_write = 0; whole.h = open_disk(disk, 0, &whole.sector); }
+        whole.h = open_disk(disk, can_write, &whole.sector, &whole.disk_len);
+        if (whole.h == INVALID_HANDLE_VALUE && can_write) {
+            can_write = 0;
+            whole.h = open_disk(disk, 0, &whole.sector, &whole.disk_len);
+        }
         if (whole.h == INVALID_HANDLE_VALUE) continue;
         whole.write_allowed = can_write;
-        n = scan_linux_partitions(whole.h, found, MAX_PARTS);
+        n = scan_linux_partitions(whole.h, whole.disk_len, found, MAX_PARTS);
         for (k = 0; k < n; k++) {
             source part = whole;
             volume *same = NULL, *have = NULL;
