@@ -905,7 +905,8 @@ static int explorer_menu(int install, const wchar_t *exe)
     HKEY key;
     LONG r;
     if (!install) {
-        RegDeleteTreeW(HKEY_CURRENT_USER, root);
+        RegDeleteTreeW(HKEY_CURRENT_USER, root); /* remove registrations from older per-user installs */
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, root);
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell\\ExtWindows.Version");
@@ -916,7 +917,9 @@ static int explorer_menu(int install, const wchar_t *exe)
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    /* Register machine-wide: elevated installation may use a different account from Explorer. */
+    RegDeleteTreeW(HKEY_CURRENT_USER, root);
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
     RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
     RegSetValueExW(key, L"SubCommands", 0, REG_SZ,
@@ -1135,7 +1138,8 @@ static int setup(int install, const wchar_t *reader)
         if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,
                                       NULL, NULL, NULL, NULL, NULL, NULL)
             && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
-            if (!rc && update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
+        /* PATH is independent of service/menu registration; don't skip it if either fails. */
+        if (update_path(1, dir)) logline(L"could not add %ls to the system PATH (error %lu)", dir, GetLastError());
     } else if (s && DeleteService(s)) {
         explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
@@ -1179,7 +1183,7 @@ static int run(int argc, wchar_t **argv)
         wprintf(L"ExtWindows %hs\nChecking GitHub releases...\n", EXTWINDOWS_VERSION);
         return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
     }
-    if (argc == 1 || (argc == 2 && !wcscmp(argv[1], L"list"))) return list_or_format(argc, argv);
+    if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
     if (argc >= 2 && argc <= 7 && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
     if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
