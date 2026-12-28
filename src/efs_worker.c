@@ -134,6 +134,7 @@ static int ew_rpc(efs_remote *r, DWORD op, const void *input, DWORD input_size,
     if (input_size) memcpy(cmd + sizeof op, input, input_size);
 
     EnterCriticalSection(&r->lock);
+    if (!r->connected) goto done;
     if (ew_write_frame(r->pipe, EW_CMD, cmd, sizeof op + input_size)) goto done;
     for (;;) {
         DWORD sent_size;
