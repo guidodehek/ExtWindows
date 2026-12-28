@@ -276,17 +276,26 @@ static int ew_is_local_service_restricted(void)
 {
     HANDLE token = NULL;
     BYTE sidbuf[SECURITY_MAX_SID_SIZE];
-    DWORD sidlen = sizeof sidbuf, n = 0;
+    DWORD sidlen = sizeof sidbuf, n = 0, il_size = 0;
     PSID sid = (PSID)sidbuf;
     TOKEN_USER *user = NULL;
+    TOKEN_MANDATORY_LABEL *integrity = NULL;
     int ok = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
     if (!CreateWellKnownSid(WinLocalServiceSid, NULL, sid, &sidlen)) goto done;
     GetTokenInformation(token, TokenUser, NULL, 0, &n);
     if (!n || !(user = (TOKEN_USER *)malloc(n))) goto done;
-    if (GetTokenInformation(token, TokenUser, user, n, &n))
-        ok = EqualSid(user->User.Sid, sid) && IsTokenRestricted(token);
+    if (!GetTokenInformation(token, TokenUser, user, n, &n)
+        || !EqualSid(user->User.Sid, sid) || !IsTokenRestricted(token)) goto done;
+    GetTokenInformation(token, TokenIntegrityLevel, NULL, 0, &il_size);
+    if (!il_size || !(integrity = (TOKEN_MANDATORY_LABEL *)malloc(il_size))) goto done;
+    if (GetTokenInformation(token, TokenIntegrityLevel, integrity, il_size, &il_size)) {
+        UCHAR count = *GetSidSubAuthorityCount(integrity->Label.Sid);
+        if (count && *GetSidSubAuthority(integrity->Label.Sid, count - 1) == SECURITY_MANDATORY_LOW_RID)
+            ok = 1;
+    }
 done:
+    free(integrity);
     free(user);
     CloseHandle(token);
     return ok;
@@ -579,7 +588,7 @@ static int ew_pipe_client_is_worker(HANDLE pipe, DWORD expected_pid, PSID local_
 int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 {
     HANDLE logon = NULL, restricted = NULL;
-    PSID local_sid = NULL;
+    PSID local_sid = NULL, low_sid = NULL;
     BYTE sidbuf[SECURITY_MAX_SID_SIZE];
     DWORD sidlen = sizeof sidbuf;
     SID_AND_ATTRIBUTES restrict_sid;
@@ -605,7 +614,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
                (unsigned long)*(uint32_t *)nonce, (unsigned long)*(uint32_t *)(nonce + 4));
     pipe_name[127] = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;GA;;;SY)(A;;GA;;;LS)", SDDL_REVISION_1, &sd, NULL)) goto fail;
+            L"D:P(A;;GA;;;SY)(A;;GA;;;LS)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd, NULL)) goto fail;
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
     r->pipe = CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
@@ -618,6 +627,17 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     restrict_sid.Attributes = 0;
     if (!CreateRestrictedToken(logon, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
                                1, &restrict_sid, &restricted)) goto fail;
+    {
+        TOKEN_MANDATORY_LABEL integrity;
+        DWORD integrity_size;
+        if (!ConvertStringSidToSidW(L"S-1-16-4096", &low_sid)) goto fail;
+        memset(&integrity, 0, sizeof integrity);
+        integrity.Label.Sid = low_sid;
+        integrity.Label.Attributes = SE_GROUP_INTEGRITY;
+        integrity_size = sizeof integrity + GetLengthSid(low_sid);
+        if (!SetTokenInformation(restricted, TokenIntegrityLevel, &integrity, integrity_size)) goto fail;
+        LocalFree(low_sid); low_sid = NULL;
+    }
 
     if (ew_enable_privilege(SE_INCREASE_QUOTA_NAME)
         || ew_enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME)) goto fail;
@@ -700,6 +720,7 @@ fail:
     if (r->job) CloseHandle(r->job);
     if (restricted) CloseHandle(restricted);
     if (logon) CloseHandle(logon);
+    if (low_sid) LocalFree(low_sid);
     if (sd) LocalFree(sd);
     memset(r, 0, sizeof *r);
     return -1;
