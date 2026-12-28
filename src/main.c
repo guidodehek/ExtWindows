@@ -96,9 +96,13 @@ static int raw_transfer(HANDLE h, uint64_t off, void *buf, DWORD len, int write)
     if (!ok) {
         error = GetLastError();
         if (error == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(event, 120000) != WAIT_OBJECT_0
-                || !GetOverlappedResult(h, &ov, &got, FALSE)) {
+            if (WaitForSingleObject(event, 120000) != WAIT_OBJECT_0) {
                 CancelIoEx(h, &ov);
+                GetOverlappedResult(h, &ov, &got, TRUE);
+                CloseHandle(event);
+                return -1;
+            }
+            if (!GetOverlappedResult(h, &ov, &got, FALSE)) {
                 CloseHandle(event);
                 return -1;
             }
@@ -158,11 +162,14 @@ static BOOL disk_ioctl(HANDLE h, DWORD code, void *in, DWORD in_len,
     ok = DeviceIoControl(h, code, in, in_len, out, out_len, &got, &ov);
     if (!ok) {
         error = GetLastError();
-        if (error != ERROR_IO_PENDING
-            || WaitForSingleObject(event, 120000) != WAIT_OBJECT_0
-            || !GetOverlappedResult(h, &ov, &got, FALSE)) {
+        if (error != ERROR_IO_PENDING) { CloseHandle(event); return FALSE; }
+        if (WaitForSingleObject(event, 120000) != WAIT_OBJECT_0) {
             CancelIoEx(h, &ov);
             GetOverlappedResult(h, &ov, &got, TRUE);
+            CloseHandle(event);
+            return FALSE;
+        }
+        if (!GetOverlappedResult(h, &ov, &got, FALSE)) {
             CloseHandle(event);
             return FALSE;
         }
