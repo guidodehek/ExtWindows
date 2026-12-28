@@ -97,7 +97,7 @@ static int raw_transfer(HANDLE h, uint64_t off, void *buf, DWORD len, int write)
     if (!ok) {
         error = GetLastError();
         if (error == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(event, 120000) != WAIT_OBJECT_0) {
+            if (WaitForSingleObject(event, 60000) != WAIT_OBJECT_0) {
                 CancelIoEx(h, &ov);
                 GetOverlappedResult(h, &ov, &got, TRUE);
                 CloseHandle(event);
