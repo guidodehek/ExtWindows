@@ -21,6 +21,7 @@
 #include "efs.h"
 #include "ext.h"
 #include "efs_worker.h"
+#include "broker_range.h"
 
 #define EXTWINDOWS_VERSION "0.4.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
@@ -117,32 +118,19 @@ static int raw_transfer(HANDLE h, uint64_t off, void *buf, DWORD len, int write)
 
 static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
 {
-    uint64_t abs, first, end, partition_end;
+    broker_io_span span;
     uint8_t *tmp;
-    DWORD span;
     int ok = 1;
     if (!len) return 0;
-    if (!s->sector || (s->len && (off > s->len || len > s->len - off))) return -1;
-    if (write && (!s->len || !s->write_allowed)) return -1;
-    if (off > UINT64_MAX - s->base) return -1;
-    abs = s->base + off;
-    if (len > UINT64_MAX - abs || abs + len > UINT64_MAX - (s->sector - 1)) return -1;
-    first = abs - abs % s->sector;
-    end = (abs + len + s->sector - 1) / s->sector * s->sector;
-    if (s->len) {
-        if (s->base > UINT64_MAX - s->len) return -1;
-        partition_end = s->base + s->len;
-        if (first < s->base || end > partition_end) return -1;
-    }
-    if (end < first || end - first > 0x7fffffffU) return -1;
-    span = (DWORD)(end - first);
-    if (!(tmp = (uint8_t *)VirtualAlloc(NULL, span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
-    if (!write || first != abs || end != abs + len)
-        ok = !raw_transfer(s->h, first, tmp, span, 0);
+    if (broker_io_range(s->base, s->len, s->sector, off, len,
+                        write, s->write_allowed, &span)) return -1;
+    if (!(tmp = (uint8_t *)VirtualAlloc(NULL, span.span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
+    if (!write || span.buffer_offset || span.span != len)
+        ok = !raw_transfer(s->h, span.disk_offset, tmp, span.span, 0);
     if (ok && write) {
-        memcpy(tmp + (abs - first), buf, len);
-        ok = !raw_transfer(s->h, first, tmp, span, 1);
-    } else if (ok) memcpy(buf, tmp + (abs - first), len);
+        memcpy(tmp + span.buffer_offset, buf, len);
+        ok = !raw_transfer(s->h, span.disk_offset, tmp, span.span, 1);
+    } else if (ok) memcpy(buf, tmp + span.buffer_offset, len);
     VirtualFree(tmp, 0, MEM_RELEASE);
     return ok ? 0 : -1;
 }
