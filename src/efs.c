@@ -902,6 +902,16 @@ int efs_rename(efs *v, const u16 *from, size_t flen, const u16 *to, size_t tlen,
 
 /* ---- formatting ---- */
 
+/* Report phases so a slow mkfs operation is attributable to a specific step. */
+static void format_stage(const char *name, time_t *previous)
+{
+    time_t now = time(NULL);
+    fprintf(stderr, "[format] %s (previous stage: %lld s)\\n",
+            name, (long long)(now - *previous));
+    fflush(stderr);
+    *previous = now;
+}
+
 #ifdef _WIN32
 __declspec(dllimport) unsigned char __stdcall SystemFunction036(void *, unsigned long);   /* RtlGenRandom */
 static int random_bytes(void *p, size_t n) { return SystemFunction036(p, (unsigned long)n) ? 0 : -1; }
@@ -932,6 +942,7 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
     errcode_t r;
     dgrp_t g;
     ext2_ino_t i;
+    time_t stage_time = time(NULL);
 
     if (type < 2 || type > 4 || size < (16u << 20)) return EFS_IO;
     memset(&p, 0, sizeof p);
@@ -952,10 +963,12 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
         p.s_checksum_type = EXT2_CRC32C_CHKSUM;
     } else if (size / 4096 >= 0xFFFFFFFFu) return EFS_IO;
 
+    format_stage("initializing filesystem structures", &stage_time);
     opening = dev;
     r = ext2fs_initialize("volume", EXT2_FLAG_64BITS, &p, &efs_io_manager, &fs);
     opening = NULL;
     if (r) return EFS_IO;
+    format_stage("allocating filesystem tables", &stage_time);
     if (new_uuid(fs->super->s_uuid) || new_uuid(fs->super->s_hash_seed)) goto fail;
     if (type == 4) fs->super->s_checksum_type = EXT2_CRC32C_CHKSUM;   /* not copied by initialize */
     ext2fs_init_csum_seed(fs);
@@ -967,6 +980,7 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
     if (label) strncpy((char *)fs->super->s_volume_name, label, sizeof fs->super->s_volume_name);
 
     if ((r = ext2fs_allocate_tables(fs))) goto fail;
+    format_stage("zeroing inode tables", &stage_time);
     for (g = 0; g < fs->group_desc_count; g++) {
         if ((r = ext2fs_zero_blocks2(fs, ext2fs_inode_table_loc(fs, g), (int)fs->inode_blocks_per_group, NULL, NULL)))
             goto fail;
@@ -974,6 +988,7 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
         ext2fs_group_desc_csum_set(fs, g);
     }
     ext2fs_zero_blocks2(NULL, 0, 0, NULL, NULL);
+    format_stage("creating root directories and metadata", &stage_time);
     /* wipe whatever was in the boot block */
     { char zero[1024]; memset(zero, 0, sizeof zero); io_channel_set_blksize(fs->io, 1024);
       r = io_channel_write_blk64(fs->io, 0, 1, zero); io_channel_set_blksize(fs->io, (int)fs->blocksize);
