@@ -14,6 +14,7 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <conio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -1134,7 +1135,7 @@ static int update_path(int install, const wchar_t *dir)
 
 static int setup(int install, const wchar_t *reader)
 {
-    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], *programs = NULL;
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], script[MAX_PATH], target_script[MAX_PATH], *slash, *programs = NULL;
     SC_HANDLE scm, s;
     int rc = 1;
 
@@ -1192,6 +1193,17 @@ static int setup(int install, const wchar_t *reader)
     if (install) {
         CreateDirectoryW(dir, NULL);
         if (_wcsicmp(self, exe) && !CopyFileW(self, exe, FALSE)) goto done;
+        /* Keep the uninstall helper beside the installed executable. */
+        wcscpy(script, self);
+        slash = wcsrchr(script, L'\\');
+        if (!slash) goto done;
+        wcscpy(slash + 1, L"uninstall.cmd");
+        _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
+        target_script[MAX_PATH - 1] = 0;
+        if (!CopyFileW(script, target_script, FALSE)) {
+            logline(L"could not copy uninstall.cmd to %ls (error %lu)", target_script, GetLastError());
+            goto done;
+        }
         if (!s) s = CreateServiceW(scm, SERVICE, L"ExtWindows (Linux partitions)", SERVICE_ALL_ACCESS,
                                    SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                    command, NULL, NULL, NULL, NULL, NULL);
@@ -1208,6 +1220,9 @@ static int setup(int install, const wchar_t *reader)
         explorer_menu(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
+        target_script[MAX_PATH - 1] = 0;
+        DeleteFileW(target_script);
         rc = 0;
     }
 done:
@@ -1277,6 +1292,6 @@ int wmain(int argc, wchar_t **argv)
     int pause = argc > 1 && !wcscmp(argv[argc - 1], L"--pause"), rc;
     if (pause) argc--;
     rc = run(argc, argv);
-    if (pause) { wprintf(L"\nPress Enter to close."); getwchar(); }
+    if (pause) { wprintf(L"\nPress any key to close."); fflush(stdout); _getch(); }
     return rc;
 }
