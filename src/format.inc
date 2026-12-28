@@ -99,7 +99,13 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             disk, number, s.len / 1e9, contents(&s));
     if (!yes) {
         wprintf(L"Type FORMAT to continue: ");
-        if (!fgetws(answer, 31, stdin) || wcsncmp(answer, L"FORMAT", 6) || (answer[6] != L'\n' && answer[6])) {
+        if (!fgetws(answer, 31, stdin)) {
+            wprintf(L"Cancelled.\n");
+            goto out;
+        }
+        /* Ignore CR/LF, but require the exact word FORMAT. */
+        answer[wcscspn(answer, L"\\r\\n")] = 0;
+        if (wcscmp(answer, L"FORMAT")) {
             wprintf(L"Cancelled.\n");
             goto out;
         }
@@ -140,7 +146,7 @@ static int interactive_format(void)
     if (wscanf(L"%15s", fs) != 1) return 1;
     /* wscanf leaves the Enter key newline pending. Consume the rest of this line
        so do_format() can wait for a fresh FORMAT confirmation with fgetws(). */
-    { int ch; while ((ch = getwchar()) != L'\\n' && ch != WEOF) { } }
+    { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
     type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
     if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
     return do_format(disk, number, type, "", 0);
