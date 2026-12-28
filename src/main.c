@@ -123,7 +123,7 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     uint8_t *tmp;
     int ok = 1;
     if (!len) return 0;
-    if (broker_io_range(s->base, s->len, s->sector, off, len,
+    if (broker_io_range(s->base, s->len, s->disk_len, s->sector, off, len,
                         write, s->write_allowed, &span)) return -1;
     /* Independently cap the partition-derived span to the physical device. */
     if (!s->disk_len || span.disk_offset > s->disk_len
