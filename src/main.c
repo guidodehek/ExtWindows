@@ -20,6 +20,7 @@
 #include <wchar.h>
 #include "efs.h"
 #include "ext.h"
+#include "efs_worker.h"
 
 #define EXTWINDOWS_VERSION "0.4.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
@@ -84,9 +85,11 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     OVERLAPPED ov = {0};
     DWORD got = 0, span;
     int ok = 1;
-    if (s->len && (off > s->len || len > s->len - off)) return -1;
+    if (!s->sector || (s->len && (off > s->len || len > s->len - off))) return -1;
     if (write && !s->len) return -1;
+    if (off > UINT64_MAX - s->base) return -1;
     abs = s->base + off;
+    if (len > UINT64_MAX - abs || abs + len > UINT64_MAX - (s->sector - 1)) return -1;
     first = abs - abs % s->sector;
     end = (abs + len + s->sector - 1) / s->sector * s->sector;
     span = (DWORD)(end - first);
@@ -158,9 +161,10 @@ typedef struct {
     uint64_t base;
     uint8_t uuid[16];
     source src;
-    efs_dev dev;
-    efs v;
-    CRITICAL_SECTION lock;       /* the library is not thread safe */
+    efs_remote worker;
+    int writable, replayed;
+    char why_ro[128];
+    CRITICAL_SECTION lock;       /* protects WinFsp callback state */
     HANDLE locks[MAX_LOCKS];
     FSP_FILE_SYSTEM *fsp;
     wchar_t label[17], letter[3];
@@ -250,35 +254,45 @@ static NTSTATUS status(int e)
     }
 }
 
-static int info(volume *m, uint32_t ino, FSP_FSCTL_FILE_INFO *fi)
+static int info_from_stat(uint32_t ino, const efs_stat *st, FSP_FSCTL_FILE_INFO *fi)
 {
-    efs_stat st;
-    if (efs_getattr(&m->v, ino, &st)) return EFS_IO;
     memset(fi, 0, sizeof *fi);
-    fi->FileAttributes = LINUX_S_ISDIR(st.mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-    if (LINUX_S_ISREG(st.mode)) fi->FileSize = st.size;
+    fi->FileAttributes = LINUX_S_ISDIR(st->mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (LINUX_S_ISREG(st->mode)) fi->FileSize = st->size;
+    if (fi->FileSize > UINT64_MAX - 4095) return EFS_IO;
     fi->AllocationSize = (fi->FileSize + 4095) / 4096 * 4096;
-    fi->CreationTime = fi->LastAccessTime = fi->LastWriteTime = fi->ChangeTime = filetime(st.mtime);
+    fi->CreationTime = fi->LastAccessTime = fi->LastWriteTime = fi->ChangeTime = filetime(st->mtime);
     fi->IndexNumber = ino;
     return EFS_OK;
 }
 
+static int info(volume *m, uint32_t ino, FSP_FSCTL_FILE_INFO *fi)
+{
+    efs_stat st;
+    if (efs_remote_getattr(&m->worker, ino, &st)) return EFS_IO;
+    return info_from_stat(ino, &st, fi);
+}
+
 static int lookup(volume *m, const wchar_t *name, efs_node *n)
 {
-    return efs_lookup(&m->v, (const u16 *)name, wcslen(name), n);
+    return efs_remote_lookup(&m->worker, (const u16 *)name, wcslen(name), n);
 }
 
 static handle *new_handle(volume *m, const efs_node *n, const wchar_t *name)
 {
     handle *h = calloc(1, sizeof *h);
     efs_stat st;
-    if (!h || efs_getattr(&m->v, n->ino, &st)) { free(h); return NULL; }
+    int locked;
+    uint32_t epoch;
+    if (!h || efs_remote_getattr(&m->worker, n->ino, &st)
+        || efs_remote_epoch(&m->worker, n->ino, &epoch)
+        || efs_remote_locked(&m->worker, n, &locked)) { free(h); return NULL; }
     h->name = _wcsdup(name);
     if (!h->name) { free(h); return NULL; }
     h->ino = n->ino;
-    h->epoch = efs_epoch(&m->v, n->ino);
+    h->epoch = epoch;
     h->isdir = LINUX_S_ISDIR(st.mode);
-    h->locked = efs_locked(&m->v, n);
+    h->locked = locked;
     return h;
 }
 
@@ -287,7 +301,7 @@ static int stale(volume *m, const handle *h) { return h->epoch != efs_epoch(&m->
 
 static NTSTATUS copy_security(volume *m, PSECURITY_DESCRIPTOR out, SIZE_T *size)
 {
-    int w = m->v.writable;
+    int w = m->writable;
     if (!size) return STATUS_SUCCESS;
     if (*size < security_len[w]) { *size = security_len[w]; return STATUS_BUFFER_OVERFLOW; }
     *size = security_len[w];
