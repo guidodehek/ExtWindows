@@ -24,7 +24,7 @@
 #include "efs_worker.h"
 #include "broker_range.h"
 
-#define EXTWINDOWS_VERSION "0.4.0"
+#define EXTWINDOWS_VERSION "0.4.1"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
