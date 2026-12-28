@@ -121,6 +121,24 @@ out:
     return rc;
 }
 
+static int interactive_format(void)
+{
+    wchar_t fs[16];
+    int disk, type;
+    unsigned number;
+    wprintf(L"Select the partition to format. Only Linux-type partitions are eligible.\n\n");
+    list_partitions();
+    wprintf(L"\nDisk number: ");
+    if (wscanf(L"%d", &disk) != 1 || disk < 0 || disk > 31) return 1;
+    wprintf(L"Partition number: ");
+    if (wscanf(L"%u", &number) != 1 || !number) return 1;
+    wprintf(L"Filesystem (ext2, ext3, ext4): ");
+    if (wscanf(L"%15s", fs) != 1) return 1;
+    type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
+    if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
+    return do_format(disk, number, type, "", 0);
+}
+
 /* relaunches itself elevated in its own console window when needed */
 static int list_or_format(int argc, wchar_t **argv)
 {
@@ -161,7 +179,11 @@ static int list_or_format(int argc, wchar_t **argv)
         CloseHandle(se.hProcess);
         return (int)code;
     }
-    if (!format) { list_partitions(); return 0; }
+    if (!format) {
+        if (argc == 2) return interactive_format();
+        list_partitions();
+        return 0;
+    }
     return do_format(disk, number, type, label, yes);
 }
 
