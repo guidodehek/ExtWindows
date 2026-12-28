@@ -13,7 +13,9 @@ and libext2fs.
 
 The source archive does not contain a prebuilt executable. Build `dist\ExtWindows.exe`
 with the instructions in [Source and licence](#source-and-licence), then run the scripts
-from the `dist` directory.
+from the `dist` directory. After installation, the installer adds the installed
+`ExtWindows.exe` directory to the system PATH, so new Command Prompt windows can run
+`ExtWindows` from any working directory. Open a new terminal after installing.
 
 ## Try it on an image first
 
@@ -68,7 +70,10 @@ ExtWindows.exe list
 ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label] [-y]
 ```
 
-You must type `FORMAT` to confirm unless you explicitly pass `-y`. Only partitions of Linux type are accepted. To give
+You must type `FORMAT` to confirm unless you explicitly pass `-y`. The Explorer
+**ExtWindows > Format...** action opens an elevated interactive partition selector.
+Only partitions of Linux type are accepted. Format progress reports the elapsed time
+spent in each filesystem-creation phase, which helps identify slow stages. To give
 an empty partition that type, use `diskpart` as administrator:
 
 ```text
