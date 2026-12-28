@@ -1200,7 +1200,7 @@ static int setup(int install, const wchar_t *reader)
         wcscpy(slash + 1, L"uninstall.cmd");
         _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
         target_script[MAX_PATH - 1] = 0;
-        if (!CopyFileW(script, target_script, FALSE)) {
+        if (_wcsicmp(script, target_script) && !CopyFileW(script, target_script, FALSE)) {
             logline(L"could not copy uninstall.cmd to %ls (error %lu)", target_script, GetLastError());
             goto done;
         }
