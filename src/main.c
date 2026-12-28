@@ -856,13 +856,13 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 DWORD got = 0, sent = 0;
                 while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
-                if (got == sizeof request && request[0] == L'U' && request[1] == L':'
+                if (got == sizeof request && (request[0] == L'U' || request[0] == L'F') && request[1] == L':'
                     && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
                     int i;
                     EnterCriticalSection(&mounts_guard);
                     for (i = 0; i < MAX_MOUNTS; i++)
                         if (mounts[i].used && mounts[i].letter[0] == request[2]) {
-                            reply.result = unmount(&mounts[i], 0) ? 2 : 0;
+                            reply.result = unmount(&mounts[i], request[0] == L'F') ? 2 : 0;
                             if (reply.result == 2) {
                                 handle *h;
                                 size_t used = 0;
@@ -909,12 +909,13 @@ static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
     return 0;
 }
 
-static int request_unmount(const wchar_t *drive)
+static int request_unmount(const wchar_t *drive, int force)
 {
     pipe_reply reply = {1};
     if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
         || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
-    if (pipe_request(L'U', drive[0], &reply)) {
+    if (force) wprintf(L"WARNING: force-unmounting %ls with open handles may cause data loss.\\n", drive);
+    if (pipe_request(force ? L'F' : L'U', drive[0], &reply)) {
         wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
     }
     if (reply.result == 2) {
@@ -1281,7 +1282,9 @@ static int run(int argc, wchar_t **argv)
         return setup(1, who);
     }
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
-    if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2], 0);
+    if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[3], L"-f")) return request_unmount(argv[2], 1);
+    if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[2], L"-f")) return request_unmount(argv[3], 1);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
         wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
