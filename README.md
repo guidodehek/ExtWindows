@@ -183,42 +183,6 @@ include:
 When appropriate, boot Linux and shut it down cleanly, or run `e2fsck` from
 Linux after ensuring the filesystem is unmounted.
 
-## Security architecture
-
-The service remains a privileged broker because Windows requires privileged
-access to physical disks and the WinFsp mount device. Filesystem metadata is
-not parsed in that LocalSystem process during automatic mounting.
-
-For each eligible partition, the service starts a separate filesystem worker
-under a restricted, **low-integrity LocalService** token with its privileges
-disabled and a restrictive SID list. The worker performs the ext2/3/4 probing,
-libext2fs operations, journal handling and directory/file parsing. It
-receives no physical-disk handle (the child is started without inherited
-handles). It can request block I/O only through a private, per-worker named
-pipe. The service verifies the connected process identity and restricted
-token before accepting requests.
-
-The broker obtains partition offsets and lengths from the Windows disk-layout
-API, not by parsing filesystem structures. It reads only the fixed ext magic
-and UUID fields to verify the worker's initial response and detect media
-replacement; it does not follow filesystem pointers or interpret variable
-metadata. Automatic mounting is limited to Linux-type partitions (MBR type
-`0x83` or the GPT Linux Data type). Partition ranges are checked against the
-physical device length, overlapping entries are rejected (apart from the MBR
-extended-partition container), and every brokered read and write is checked
-against the assigned partition. Sector rounding for raw disk transfers is
-also kept inside both the partition and device boundaries.
-The broker independently enforces whether writes are allowed, including
-read-only installations and read-only fallbacks.
-
-The worker pipe uses bounded, overlapped I/O. If the worker stops responding
-or violates the protocol, the broker terminates it and fails the affected
-filesystem operation. This separates parser compromise from direct access to
-the LocalSystem disk broker, but it does not make filesystem parsing risk-free:
-a compromised worker can still damage the filesystem on its assigned
-partition by issuing permitted in-partition writes. Keep backups and test
-write support with nonessential media.
-
 ## Notes and limitations
 
 - Stop the ExtWindows service (as administrator), or shut down Windows, before
