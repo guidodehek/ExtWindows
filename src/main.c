@@ -14,13 +14,14 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <conio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include "efs.h"
 #include "ext.h"
 
-#define EXTWINDOWS_VERSION "0.5"
+#define EXTWINDOWS_VERSION "0.4.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
@@ -149,9 +150,11 @@ static int lock_volumes(int disk, uint64_t base, uint64_t len, HANDLE *held)
 
 /* ---- one mounted volume ---- */
 
+struct open_handle;
 typedef struct {
     int used, seen, disk, nlocks, closing;
     volatile LONG open_handles;
+    struct open_handle *open_files;
     uint64_t base;
     uint8_t uuid[16];
     source src;
@@ -227,7 +230,9 @@ static UINT64 filetime(int64_t unix_time)
 
 #define VOL(fs) ((volume *)(fs)->UserContext)
 
-typedef struct { uint32_t ino, epoch; int locked, isdir; } handle;
+typedef struct open_handle { uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next; } handle;
+#define PIPE_PATH_CHARS 2048
+typedef struct { DWORD result; wchar_t paths[PIPE_PATH_CHARS]; } pipe_reply;
 
 static NTSTATUS status(int e)
 {
@@ -263,11 +268,13 @@ static int lookup(volume *m, const wchar_t *name, efs_node *n)
     return efs_lookup(&m->v, (const u16 *)name, wcslen(name), n);
 }
 
-static handle *new_handle(volume *m, const efs_node *n)
+static handle *new_handle(volume *m, const efs_node *n, const wchar_t *name)
 {
-    handle *h = malloc(sizeof *h);
+    handle *h = calloc(1, sizeof *h);
     efs_stat st;
     if (!h || efs_getattr(&m->v, n->ino, &st)) { free(h); return NULL; }
+    h->name = _wcsdup(name);
+    if (!h->name) { free(h); return NULL; }
     h->ino = n->ino;
     h->epoch = efs_epoch(&m->v, n->ino);
     h->isdir = LINUX_S_ISDIR(st.mode);
@@ -330,10 +337,10 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     (void)options; (void)access;
     ENTER(m);
     r = m->closing ? EFS_DENIED : lookup(m, name, &n);
-    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) InterlockedIncrement(&m->open_handles);
+    if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
+    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
-    if (r) { free(h); return status(r); }
+    if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
     return STATUS_SUCCESS;
 }
@@ -348,10 +355,10 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     (void)access; (void)attr; (void)sd; (void)alloc;
     ENTER(m);
     r = m->closing ? EFS_DENIED : efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
-    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) InterlockedIncrement(&m->open_handles);
+    if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
+    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
-    if (r) { free(h); return status(r); }
+    if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
     return STATUS_SUCCESS;
 }
@@ -383,7 +390,18 @@ static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
     LEAVE(m);
 }
 
-static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx) { if (ctx) InterlockedDecrement(&VOL(fs)->open_handles); free(ctx); }
+static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx, **p;
+    if (!h) return;
+    ENTER(m);
+    for (p = (handle **)&m->open_files; *p && *p != h; p = &(*p)->next) { }
+    if (*p == h) { *p = h->next; InterlockedDecrement(&m->open_handles); }
+    LEAVE(m);
+    free(h->name);
+    free(h);
+}
 
 static NTSTATUS op_read(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG done)
 {
@@ -560,6 +578,17 @@ static int unmount(volume *m, int force)
     logline(L"unmounting %ls", m->letter);
     p_FspFileSystemStopDispatcher(m->fsp);
     p_FspFileSystemDelete(m->fsp);
+    if (force) {
+        handle *h = (handle *)m->open_files;
+        while (h) {
+            handle *next = h->next;
+            free(h->name);
+            free(h);
+            h = next;
+        }
+        m->open_files = NULL;
+        m->open_handles = 0;
+    }
     {
         uint8_t uuid[16];
         if (raw_read(&m->src, 1024 + 0x68, uuid, 16) || memcmp(uuid, m->uuid, 16)) {
@@ -821,7 +850,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
     while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
         HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, 0, 16, 250, &sa);
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, sizeof(pipe_reply), 16, 250, &sa);
         if (pipe == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
         {
             BOOL connected = FALSE;
@@ -833,19 +862,39 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 if (error != ERROR_PIPE_LISTENING || WaitForSingleObject(stop_event, 50) != WAIT_TIMEOUT) break;
             }
             if (connected) {
-                wchar_t request[3] = {0}; DWORD got = 0, result = 1;
+                wchar_t request[4] = {0};
+                pipe_reply reply = {1};
+                DWORD got = 0, sent = 0;
                 while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
-                if (got == sizeof request && request[1] == L':' && request[0] >= L'A' && request[0] <= L'Z') {
-                int i;
-                EnterCriticalSection(&mounts_guard);
-                for (i = 0; i < MAX_MOUNTS; i++)
-                    if (mounts[i].used && mounts[i].letter[0] == request[0]) {
-                        result = unmount(&mounts[i], 0) ? 2 : 0; break;
-                    }
-                LeaveCriticalSection(&mounts_guard);
-            }
-                { DWORD sent = 0; WriteFile(pipe, &result, sizeof result, &sent, NULL); }
+                if (got == sizeof request && (request[0] == L'U' || request[0] == L'F') && request[1] == L':'
+                    && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
+                    int i;
+                    EnterCriticalSection(&mounts_guard);
+                    for (i = 0; i < MAX_MOUNTS; i++)
+                        if (mounts[i].used && mounts[i].letter[0] == request[2]) {
+                            reply.result = unmount(&mounts[i], request[0] == L'F') ? 2 : 0;
+                            if (reply.result == 2) {
+                                handle *h;
+                                size_t used = 0;
+                                ENTER(&mounts[i]);
+                                for (h = (handle *)mounts[i].open_files; h; h = h->next) {
+                                    int n = _snwprintf(reply.paths + used, PIPE_PATH_CHARS - used, L"  %ls\r\n", h->name);
+                                    if (n < 0 || (size_t)n >= PIPE_PATH_CHARS - used) {
+                                        static const wchar_t more[] = L"  ... (list truncated)\r\n";
+                                        size_t chars = sizeof more / sizeof more[0];
+                                        if (PIPE_PATH_CHARS - used > chars) wcscpy(reply.paths + PIPE_PATH_CHARS - chars, more);
+                                        break;
+                                    }
+                                    used += (size_t)n;
+                                }
+                                LEAVE(&mounts[i]);
+                            }
+                            break;
+                        }
+                    LeaveCriticalSection(&mounts_guard);
+                }
+                WriteFile(pipe, &reply, sizeof reply, &sent, NULL);
             }
         }
         DisconnectNamedPipe(pipe);
@@ -855,63 +904,125 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     return 0;
 }
 
-static int request_unmount(const wchar_t *drive)
+static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
 {
     HANDLE pipe;
-    DWORD wrote = 0, got = 0, result = 1;
-    wchar_t request[3];
-    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
-        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
-    request[0] = drive[0]; request[1] = L':'; request[2] = 0;
-    if (!WaitNamedPipeW(PIPE_NAME, 5000)) { wprintf(L"ExtWindows service is not available.\n"); return 1; }
+    DWORD wrote = 0, got = 0;
+    wchar_t request[4] = { operation, L':', letter, 0 };
+    if (!WaitNamedPipeW(PIPE_NAME, 5000)) return 1;
     pipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (pipe == INVALID_HANDLE_VALUE) { wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1; }
+    if (pipe == INVALID_HANDLE_VALUE) return 1;
     if (!WriteFile(pipe, request, sizeof request, &wrote, NULL) || wrote != sizeof request
-        || !ReadFile(pipe, &result, sizeof result, &got, NULL) || got != sizeof result) {
+        || !ReadFile(pipe, reply, sizeof *reply, &got, NULL) || got != sizeof *reply) {
         CloseHandle(pipe); return 1;
     }
     CloseHandle(pipe);
-    if (result == 2) { wprintf(L"Close files and Explorer windows using %ls, then try again.\n", drive); return 1; }
-    if (result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
+    return 0;
+}
+
+static int request_unmount(const wchar_t *drive, int force)
+{
+    pipe_reply reply = {1};
+    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
+        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
+    if (force) wprintf(L"WARNING: force-unmounting %ls with open handles may cause data loss.\n", drive);
+    if (pipe_request(force ? L'F' : L'U', drive[0], &reply)) {
+        wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
+    }
+    if (reply.result == 2) {
+        wprintf(L"Cannot unmount %ls; these files or folders still have open handles:\n%ls", drive, reply.paths[0] ? reply.paths : L"  (Windows did not report a path)\n");
+        wprintf(L"Close the listed items (or the applications using them) and try again.\n");
+        return 1;
+    }
+    if (reply.result) { wprintf(L"No ExtWindows mount found for %ls.\n", drive); return 1; }
     wprintf(L"Unmounted %ls.\n", drive);
     return 0;
 }
 
-static int explorer_menu(int install, const wchar_t *exe)
+/* Add one static command to Explorer's CommandStore. */
+static int menu_store_verb(const wchar_t *store, const wchar_t *name,
+                           const wchar_t *label, const wchar_t *exe, const wchar_t *args)
 {
     HKEY key;
-    wchar_t command[MAX_PATH + 80];
+    wchar_t path[512], command[MAX_PATH + 128];
     LONG r;
-    const wchar_t *root = L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount";
-    const wchar_t *about = L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion";
+
+    _snwprintf(path, 511, L"%ls\\%ls", store, name);
+    path[511] = 0;
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    /* The CommandStore verb's default value is its displayed label. */
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)label,
+                       (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return 1;
+
+    wcscat(path, L"\\command");
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+    if (r != ERROR_SUCCESS) return 1;
+    _snwprintf(command, MAX_PATH + 127, L"\"%ls\" %ls", exe, args);
+    command[MAX_PATH + 127] = 0;
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command,
+                       (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS ? 0 : 1;
+}
+
+/* Register the machine-wide drive menu using Microsoft's SubCommands + CommandStore layout. */
+static int explorer_menu(int install, const wchar_t *exe)
+{
+    static const wchar_t *verbs[] = {
+        L"ExtWindows.Version",
+        L"ExtWindows.Format",
+        L"ExtWindows.Unmount"
+    };
+    const wchar_t *parent = L"Software\\Classes\\Drive\\shell\\ExtWindows";
+    const wchar_t *store = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
+    const wchar_t *subcommands =
+        L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount";
+    const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount" };
+    const wchar_t *arguments[] = {
+        L"version --pause",
+        L"format --pause",
+        L"unmount \"%1\" --pause"
+    };
+    HKEY key;
+    LONG r;
+    int i;
+
     if (!install) {
-        RegDeleteTreeW(HKEY_CURRENT_USER, root);
-        RegDeleteTreeW(HKEY_CURRENT_USER, about);
+        RegDeleteTreeW(HKEY_CURRENT_USER, parent);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, parent);
+        for (i = 0; i < (int)(sizeof verbs / sizeof verbs[0]); i++) {
+            wchar_t path[512];
+            _snwprintf(path, 511, L"%ls\\%ls", store, verbs[i]);
+            path[511] = 0;
+            RegDeleteTreeW(HKEY_LOCAL_MACHINE, path);
+        }
+        /* Remove entries from the earlier ExtendedSubCommandsKey experiment too. */
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindows");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount");
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
         return 0;
     }
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, root, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
+
+    /* Remove stale registrations before writing a fresh, deterministic layout. */
+    explorer_menu(0, NULL);
+    r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, parent, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Unmount with ExtWindows", sizeof(L"Unmount with ExtWindows"));
-    RegSetValueExW(key, L"AppliesTo", 0, REG_SZ, (const BYTE *)L"System.Volume.FileSystem:=\"ext4\"", sizeof(L"System.Volume.FileSystem:=\"ext4\""));
+    /* Leave the parent's (Default) value unset; MUIVerb labels the menu. */
+    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows",
+                       sizeof(L"ExtWindows"));
+    if (r == ERROR_SUCCESS)
+        r = RegSetValueExW(key, L"SubCommands", 0, REG_SZ, (const BYTE *)subcommands,
+                           (DWORD)((wcslen(subcommands) + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" unmount \"%%1\"", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsUnmount\\command",
-                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    _snwprintf(command, MAX_PATH + 79, L"\"%ls\" check-updates", exe);
-    command[MAX_PATH + 79] = 0;
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, about, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"ExtWindows version / Check for updates", sizeof(L"ExtWindows version / Check for updates"));
-    RegCloseKey(key);
-    r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\ExtWindowsVersion\\command",
-                        0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
-    if (r != ERROR_SUCCESS) return 1;
-    RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)command, (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
+
+    for (i = 0; i < (int)(sizeof verbs / sizeof verbs[0]); i++)
+        if (menu_store_verb(store, verbs[i], labels[i], exe, arguments[i])) return 1;
+
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 0;
 }
@@ -999,9 +1110,60 @@ static int stop_service(SC_HANDLE s)
     return rc;
 }
 
+/* Add/remove the installed command directory from the machine PATH. */
+static int update_path(int install, const wchar_t *dir)
+{
+    HKEY key;
+    wchar_t path[8192], next[8192], *p, *q;
+    DWORD type = REG_EXPAND_SZ, bytes = sizeof path, used = 0;
+    int found = 0;
+    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+        0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (r != ERROR_SUCCESS) return 1;
+    r = RegQueryValueExW(key, L"Path", NULL, &type, (BYTE *)path, &bytes);
+    if (r != ERROR_SUCCESS || bytes < sizeof(wchar_t) || bytes > sizeof path) {
+        RegCloseKey(key); return 1;
+    }
+    path[(bytes / sizeof(wchar_t)) - 1] = 0;
+    next[0] = 0;
+    for (p = path; *p; p = *q ? q + 1 : q) {
+        wchar_t item[1024];
+        size_t n;
+        q = wcschr(p, L';');
+        if (!q) q = p + wcslen(p);
+        n = (size_t)(q - p);
+        if (n >= sizeof item / sizeof item[0]) n = sizeof item / sizeof item[0] - 1;
+        wmemcpy(item, p, n); item[n] = 0;
+        while (n && item[n - 1] == L' ') item[--n] = 0;
+        if (!_wcsicmp(item, dir)) { found = 1; if (!install) continue; }
+        if (!n) continue;
+        if (used) next[used++] = L';';
+        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
+        wmemcpy(next + used, item, n); used += (DWORD)n; next[used] = 0;
+        if (!*q) break;
+    }
+    if (install && !found) {
+        size_t n = wcslen(dir);
+        if (used && used + 1 < sizeof next / sizeof next[0]) next[used++] = L';';
+        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
+        wcscpy(next + used, dir);
+    }
+    r = RegSetValueExW(key, L"Path", 0, type, (const BYTE *)next,
+                       (DWORD)((wcslen(next) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (r == ERROR_SUCCESS) {
+        DWORD_PTR ignored;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
+                            SMTO_ABORTIFHUNG, 5000, &ignored);
+        return 0;
+    }
+    return 1;
+}
+
 static int setup(int install, const wchar_t *reader)
 {
-    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], *programs = NULL;
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], script[MAX_PATH], target_script[MAX_PATH], *slash, *programs = NULL;
     SC_HANDLE scm, s;
     int rc = 1;
 
@@ -1059,16 +1221,36 @@ static int setup(int install, const wchar_t *reader)
     if (install) {
         CreateDirectoryW(dir, NULL);
         if (_wcsicmp(self, exe) && !CopyFileW(self, exe, FALSE)) goto done;
+        /* Keep the uninstall helper beside the installed executable. */
+        wcscpy(script, self);
+        slash = wcsrchr(script, L'\\');
+        if (!slash) goto done;
+        wcscpy(slash + 1, L"uninstall.cmd");
+        _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
+        target_script[MAX_PATH - 1] = 0;
+        if (_wcsicmp(script, target_script) && !CopyFileW(script, target_script, FALSE)) {
+            logline(L"could not copy uninstall.cmd to %ls (error %lu)", target_script, GetLastError());
+            goto done;
+        }
         if (!s) s = CreateServiceW(scm, SERVICE, L"ExtWindows (Linux partitions)", SERVICE_ALL_ACCESS,
                                    SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                    command, NULL, NULL, NULL, NULL, NULL);
         /* an existing service keeps its old command line unless we update it */
         if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,
                                       NULL, NULL, NULL, NULL, NULL, NULL)
-            && StartServiceW(s, 0, NULL)) rc = explorer_menu(1, exe) ? 1 : 0;
-    } else if (s && DeleteService(s)) {
+            && StartServiceW(s, 0, NULL)) rc = 0;
+        else logline(L"could not configure or start the ExtWindows service");
+        /* Register the menu and PATH independently, even if service startup fails. */
+        if (explorer_menu(1, exe)) { logline(L"could not register the Explorer context menu"); rc = 1; }
+        if (update_path(1, dir)) logline(L"could not add %ls to the system PATH", dir);
+    } else {
+        if (s && !DeleteService(s)) goto done;
         explorer_menu(0, exe);
+        if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
+        target_script[MAX_PATH - 1] = 0;
+        DeleteFileW(target_script);
         rc = 0;
     }
 done:
@@ -1082,7 +1264,14 @@ done:
 static int run(int argc, wchar_t **argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) { allow_write = 0; argc--; }
+    if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) {
+        if (argc > 1 && !wcscmp(argv[1], L"install")) {
+            wprintf(L"Install does not support --read-only. Use --all-users (default) or --current-user.\n");
+            return 1;
+        }
+        allow_write = 0;
+        argc--;
+    }
     if (argc == 3 && !wcscmp(argv[1], L"service")) {
         SERVICE_TABLE_ENTRYW table[] = { { (PWSTR)SERVICE, service_main }, { NULL, NULL } };
         service_reader = argv[2];
@@ -1091,50 +1280,39 @@ static int run(int argc, wchar_t **argv)
     if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"install")) {
         /* the user is captured before elevation, which may switch to another account */
         wchar_t sid[200];
-        const wchar_t *who = sid;
-        if (argc == 3 && !wcscmp(argv[2], L"--all-users")) who = L"*";
-        else if (argc == 3) who = argv[2];
-        else if (my_sid(sid, 200)) return 1;
+        const wchar_t *who = L"*"; /* all interactive users is the default */
+        if (argc == 3 && !wcscmp(argv[2], L"--current-user")) {
+            if (my_sid(sid, 200)) return 1;
+            who = sid;
+        } else if (argc == 3 && !wcscmp(argv[2], L"--all-users")) {
+            who = L"*";
+        } else if (argc == 3) {
+            who = argv[2]; /* also accept an explicit reader SID */
+        }
         if (!valid_reader(who)) return 1;
         return setup(1, who);
     }
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
-    if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2], 0);
+    if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[3], L"-f")) return request_unmount(argv[2], 1);
+    if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[2], L"-f")) return request_unmount(argv[3], 1);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
-        wprintf(L"ExtWindows %hs\\n", EXTWINDOWS_VERSION);
+        wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
     }
     if (argc == 2 && !wcscmp(argv[1], L"check-updates")) {
-        wprintf(L"ExtWindows %hs\\nChecking GitHub releases...\\n", EXTWINDOWS_VERSION);
+        wprintf(L"ExtWindows %hs\nChecking GitHub releases...\n", EXTWINDOWS_VERSION);
         return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
     }
     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
-    if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
-    if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
-    if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
-        /* test mode: a disk image holding one file system, with the user's own rights */
-        source s = {0};
-        wchar_t sid[200];
-        LARGE_INTEGER size;
-        s.sector = 512;
-        s.h = CreateFileW(argv[2], allow_write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ,
-                          NULL, OPEN_EXISTING, 0, NULL);
-        if (s.h == INVALID_HANDLE_VALUE || !GetFileSizeEx(s.h, &size)) return 1;
-        s.len = (uint64_t)size.QuadPart;
-        if (!s.len || my_sid(sid, 200) || prepare(sid) || mount(&s, -1, argv[3], allow_write)) return 1;
-        wprintf(L"Mounted. Press Enter to unmount.\n");
-        getwchar();
-        unmount(&mounts[0], 1);
-        return 0;
-    }
-    wprintf(L"ExtWindows 0.4 - ext2/3/4 drive letters\n"
+    if (argc >= 2 && argc <= 7 && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
+    wprintf(L"ExtWindows - ext2/3/4 drive tool.\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
-            L"  ExtWindows install [--all-users] [--read-only]\n  ExtWindows uninstall\n"
-            L"  ExtWindows list                               (administrator)\n"
-            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label]   (administrator)\n"
-            L"  ExtWindows create-image <file> <megabytes>\n"
-            L"  ExtWindows mount <image> <X:> [--read-only]\n  ExtWindows unmount <X:>\n");
+            L"  ExtWindows install [--all-users | --current-user]\n  ExtWindows uninstall\n"
+            L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
+            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
+            L"  ExtWindows unmount <X:>\n");
     return 1;
 }
 
@@ -1143,6 +1321,6 @@ int wmain(int argc, wchar_t **argv)
     int pause = argc > 1 && !wcscmp(argv[argc - 1], L"--pause"), rc;
     if (pause) argc--;
     rc = run(argc, argv);
-    if (pause) { wprintf(L"\nPress Enter to close."); getwchar(); }
+    if (pause) { wprintf(L"\nPress any key to close."); fflush(stdout); _getch(); }
     return rc;
 }
