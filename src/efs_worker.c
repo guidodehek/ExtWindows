@@ -349,7 +349,7 @@ int efs_worker_main(const wchar_t *pipe_name)
         p = body + sizeof op; n = size - sizeof op;
 
 #define NEED(sz) do { if (n != (DWORD)(sz)) goto command_done; } while (0)
-#define OUT(type_) do { out = (BYTE *)malloc(sizeof(type_)); if (!out) goto command_done; memcpy(out, &(type_), sizeof(type_)); outn = sizeof(type_); } while (0)
+#define EW_OUT(type_) do { out = (BYTE *)malloc(sizeof(type_)); if (!out) goto command_done; memcpy(out, &(type_), sizeof(type_)); outn = sizeof(type_); } while (0)
         switch (op) {
         case EW_OPEN: {
             int want_write;
@@ -368,7 +368,7 @@ int efs_worker_main(const wchar_t *pipe_name)
                     memcpy(meta.label, fs.fs->super->s_volume_name, 16);
                 }
                 opened = 1;
-                OUT(meta);
+                EW_OUT(meta);
             }
             break;
         }
@@ -383,21 +383,21 @@ int efs_worker_main(const wchar_t *pipe_name)
             uint64_t v[2];
             NEED(0);
             if (!opened) { rc = EFS_IO; break; }
-            efs_space(&fs, &v[0], &v[1]); rc = EFS_OK; OUT(v);
+            efs_space(&fs, &v[0], &v[1]); rc = EFS_OK; EW_OUT(v);
             break;
         }
         case EW_GETATTR: {
             uint32_t ino; efs_stat st;
             NEED(sizeof ino); memcpy(&ino, p, sizeof ino);
             rc = opened ? efs_getattr(&fs, ino, &st) : EFS_IO;
-            if (!rc) OUT(st);
+            if (!rc) EW_OUT(st);
             break;
         }
         case EW_EPOCH: {
             uint32_t ino, epoch;
             NEED(sizeof ino); memcpy(&ino, p, sizeof ino);
             if (!opened) { rc = EFS_IO; break; }
-            epoch = efs_epoch(&fs, ino); rc = EFS_OK; OUT(epoch);
+            epoch = efs_epoch(&fs, ino); rc = EFS_OK; EW_OUT(epoch);
             break;
         }
         case EW_LOOKUP: {
@@ -407,14 +407,14 @@ int efs_worker_main(const wchar_t *pipe_name)
             memcpy(&q, p, sizeof q);
             if (q.len > 32767 || n != sizeof q + q.len * sizeof(u16)) break;
             rc = opened ? efs_lookup(&fs, (const u16 *)(p + sizeof q), q.len, &node) : EFS_IO;
-            if (!rc) OUT(node);
+            if (!rc) EW_OUT(node);
             break;
         }
         case EW_LOCKED: {
             efs_node node; int locked;
             NEED(sizeof node); memcpy(&node, p, sizeof node);
             if (!opened) { rc = EFS_IO; break; }
-            locked = efs_locked(&fs, &node); rc = EFS_OK; OUT(locked);
+            locked = efs_locked(&fs, &node); rc = EFS_OK; EW_OUT(locked);
             break;
         }
         case EW_READ: {
@@ -458,7 +458,7 @@ int efs_worker_main(const wchar_t *pipe_name)
             memcpy(&q, p, sizeof q);
             if (q.len > 32767 || n != sizeof q + q.len * sizeof(u16)) break;
             rc = opened ? efs_create(&fs, (const u16 *)(p + sizeof q), q.len, q.isdir != 0, &node) : EFS_IO;
-            if (!rc) OUT(node);
+            if (!rc) EW_OUT(node);
             break;
         }
         case EW_CAN_REMOVE: {
@@ -528,7 +528,7 @@ int efs_worker_main(const wchar_t *pipe_name)
             uint8_t uuid[16];
             NEED(0);
             if (!opened || dev.read(&dev, 1024 + 0x68, uuid, sizeof uuid)) { rc = EFS_IO; break; }
-            rc = EFS_OK; OUT(uuid);
+            rc = EFS_OK; EW_OUT(uuid);
             break;
         }
         case EW_SET_WRITE_FAILED:
@@ -540,7 +540,7 @@ command_done:
         free(out);
         free(body);
 #undef NEED
-#undef OUT
+#undef EW_OUT
         if (!running) break;
     }
     if (opened) efs_close(&fs);
@@ -891,13 +891,15 @@ int efs_remote_truncate(efs_remote *r, uint32_t ino, uint64_t size)
 {
     ew_truncate_request q = {ino, size}; BYTE *p = NULL; DWORD n = 0;
     int rc = ew_remote_result(r, EW_TRUNCATE, &q, sizeof q, &p, &n);
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_set_mtime(efs_remote *r, uint32_t ino, int64_t mtime)
 {
     ew_mtime_request q = {ino, mtime}; BYTE *p = NULL; DWORD n = 0;
     int rc = ew_remote_result(r, EW_SET_MTIME, &q, sizeof q, &p, &n);
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_create(efs_remote *r, const u16 *path, size_t len, int isdir, efs_node *node)
 {
@@ -909,12 +911,14 @@ int efs_remote_create(efs_remote *r, const u16 *path, size_t len, int isdir, efs
     rc = ew_remote_result(r, EW_CREATE, in, sizeof q + (DWORD)len * sizeof(u16), &p, &n);
     free(in);
     if (rc == 0 && n == sizeof *node) memcpy(node, p, sizeof *node); else if (rc == 0) rc = -1;
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_can_remove(efs_remote *r, const efs_node *node)
 {
     BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_CAN_REMOVE, node, sizeof *node, &p, &n);
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_remove(efs_remote *r, const u16 *path, size_t len)
 {
@@ -924,7 +928,8 @@ int efs_remote_remove(efs_remote *r, const u16 *path, size_t len)
     in = (BYTE *)malloc(sizeof q + (DWORD)len * sizeof(u16)); if (!in) return EFS_IO;
     memcpy(in, &q, sizeof q); memcpy(in + sizeof q, path, len * sizeof(u16));
     rc = ew_remote_result(r, EW_REMOVE, in, sizeof q + (DWORD)len * sizeof(u16), &p, &n);
-    free(in); if (p) EW_FREE_RESULT(p); return rc;
+    free(in); if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_rename(efs_remote *r, const u16 *from, size_t flen, const u16 *to, size_t tlen, int replace)
 {
@@ -935,7 +940,8 @@ int efs_remote_rename(efs_remote *r, const u16 *from, size_t flen, const u16 *to
     memcpy(in, &q, sizeof q); memcpy(in + sizeof q, from, flen * sizeof(u16));
     memcpy(in + sizeof q + flen * sizeof(u16), to, tlen * sizeof(u16));
     rc = ew_remote_result(r, EW_RENAME, in, sizeof q + ((DWORD)flen + (DWORD)tlen) * sizeof(u16), &p, &n);
-    free(in); if (p) EW_FREE_RESULT(p); return rc;
+    free(in); if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_dir_page(efs_remote *r, uint32_t ino, const u16 *marker, size_t marker_len, efs_worker_dir *page)
 {
@@ -961,18 +967,21 @@ int efs_remote_dir_page(efs_remote *r, uint32_t ino, const u16 *marker, size_t m
             }
         }
     }
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_uuid(efs_remote *r, uint8_t uuid[16])
 {
     BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_UUID, NULL, 0, &p, &n);
     if (rc == 0 && n == 16) memcpy(uuid, p, 16); else if (rc == 0) rc = -1;
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 int efs_remote_set_write_failed(efs_remote *r)
 {
     BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_SET_WRITE_FAILED, NULL, 0, &p, &n);
-    if (p) EW_FREE_RESULT(p); return rc;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
 }
 
 void efs_remote_stop(efs_remote *r)
