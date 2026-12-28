@@ -157,7 +157,8 @@ static int format_drive(const wchar_t *drive)
 {
     int disk = -1, type = 0, matches = 0;
     uint64_t base = 0;
-    DWORD i, number = 0, sector = 0;
+    DWORD i, number = 0;
+    uint32_t sector = 0;
     wchar_t fs[16];
     HANDLE h;
     DRIVE_LAYOUT_INFORMATION_EX *l;
