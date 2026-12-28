@@ -59,7 +59,6 @@ int efs_remote_rename(efs_remote *r, const u16 *from, size_t flen,
                       const u16 *to, size_t tlen, int replace);
 int efs_remote_dir_page(efs_remote *r, uint32_t ino, const u16 *marker,
                          size_t marker_len, efs_worker_dir *page);
-int efs_remote_uuid(efs_remote *r, uint8_t uuid[16]);
 int efs_remote_set_write_failed(efs_remote *r);
 int efs_worker_main(const wchar_t *pipe_name);
 
