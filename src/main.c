@@ -139,6 +139,18 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     return ok ? 0 : -1;
 }
 
+/* Read only the fixed ext superblock UUID field in the privileged broker.
+ * This is not a filesystem parser; it provides an independent media identity
+ * check that does not trust metadata returned by the worker. */
+static int broker_read_uuid(source *s, uint8_t uuid[16])
+{
+    uint8_t sb[1024];
+    if (!uuid || s->len < 2048 || raw_io(s, 1024, sb, sizeof sb, 0)
+        || sb[0x38] != 0x53 || sb[0x39] != 0xEF) return -1;
+    memcpy(uuid, sb + 0x68, 16);
+    return 0;
+}
+
 /* Device-control queries use the same overlapped handle mode as raw I/O. */
 static BOOL disk_ioctl(HANDLE h, DWORD code, void *in, DWORD in_len,
                        void *out, DWORD out_len, DWORD *transferred)
@@ -699,9 +711,12 @@ static int unmount(volume *m, int force)
     }
     {
         uint8_t uuid[16];
-        if (efs_remote_uuid(&m->worker, uuid) || memcmp(uuid, m->uuid, 16)) {
+        if (broker_read_uuid(&m->src, uuid) || memcmp(uuid, m->uuid, 16)) {
             logline(L"the partition changed or is gone; nothing more is written to it");
+            m->src.write_allowed = 0;
+            ENTER(m);
             (void)efs_remote_set_write_failed(&m->worker);
+            LEAVE(m);
         }
     }
     /* The worker performs efs_close and is gone before the broker releases its disk handle. */
@@ -721,6 +736,7 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     volume *m = NULL;
     efs_worker_meta meta;
     uint32_t serial;
+    uint8_t broker_uuid[16];
     DWORD drives = GetLogicalDrives();
     int i, letter, volume_lock_initialized = 0, rc;
     NTSTATUS r;
@@ -752,7 +768,9 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     memset(&meta, 0, sizeof meta);
     rc = efs_remote_open(&m->worker, write, &meta);
     if (rc != EFS_OK || (meta.writable != 0 && meta.writable != 1)
-        || (meta.replayed != 0 && meta.replayed != 1)) {
+        || (meta.replayed != 0 && meta.replayed != 1)
+        || broker_read_uuid(&m->src, broker_uuid)
+        || memcmp(meta.uuid, broker_uuid, sizeof broker_uuid)) {
         logline(L"disk %d offset %llu: unsupported, damaged or invalid worker response (result %d)",
                 disk, (unsigned long long)src->base, rc);
         goto worker_fail;
@@ -762,7 +780,7 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     m->src.write_allowed = m->src.write_allowed && meta.writable;
     m->writable = m->src.write_allowed;
     m->replayed = meta.replayed;
-    memcpy(m->uuid, meta.uuid, sizeof m->uuid);
+    memcpy(m->uuid, broker_uuid, sizeof m->uuid);
     if (m->replayed) logline(L"disk %d: completed the changes that were interrupted last time", disk);
     if (write && !m->writable)
         logline(L"disk %d: mounting read-only, the volume %hs", disk, meta.why_ro);
