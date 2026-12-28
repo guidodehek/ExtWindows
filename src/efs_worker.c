@@ -453,6 +453,7 @@ int efs_worker_main(const wchar_t *pipe_name)
             start = q.marker_len ? efs_after(d, (const u16 *)(p + sizeof q), q.marker_len) : 0;
             entries = (efs_worker_dirent *)calloc(EFS_WORKER_DIR_ENTRIES, sizeof *entries);
             if (!entries) break;
+            memset(&head, 0, sizeof head);
             memset(&dir, 0, sizeof dir); dir.ino = dir.entry = q.ino;
             for (i = start; i < d->n && head.count < EFS_WORKER_DIR_ENTRIES; i++) {
                 size_t nl = efs_len(d->e[i].name);
@@ -554,6 +555,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     wchar_t exe[MAX_PATH], pipe_name[128], command[MAX_PATH + 256];
     BYTE nonce[8];
     DWORD mode;
+    HANDLE worker_thread = NULL;
     int connected = 0;
 
     memset(r, 0, sizeof *r);
@@ -591,7 +593,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (!CreateProcessAsUserW(restricted, exe, command, NULL, NULL, FALSE,
                               CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) goto fail;
     r->process = pi.hProcess;
-    CloseHandle(pi.hThread);
+    worker_thread = pi.hThread;
 
     r->job = CreateJobObjectW(NULL, NULL);
     if (!r->job) goto fail;
@@ -603,7 +605,8 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
                                  &job_limit, sizeof job_limit)
         || !AssignProcessToJobObject(r->job, r->process)) goto fail;
     /* There are no inherited handles: the worker receives only this pipe name. */
-    ResumeThread(pi.hThread);
+    if (ResumeThread(worker_thread) == (DWORD)-1) goto fail;
+    CloseHandle(worker_thread); worker_thread = NULL;
 
     for (DWORD i = 0; i < 200; i++) {
         if (ConnectNamedPipe(r->pipe, NULL)) { connected = 1; break; }
@@ -625,6 +628,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     return 0;
 
 fail:
+    if (worker_thread) CloseHandle(worker_thread);
     if (r->job) TerminateJobObject(r->job, ERROR_PROCESS_ABORTED);
     else if (r->process) TerminateProcess(r->process, ERROR_PROCESS_ABORTED);
     if (r->pipe) { DisconnectNamedPipe(r->pipe); CloseHandle(r->pipe); }
@@ -647,7 +651,7 @@ static int ew_remote_result(efs_remote *r, DWORD op, const void *in, DWORD inlen
 
 int efs_remote_open(efs_remote *r, int want_write, efs_worker_meta *meta)
 {
-    BYTE *p; DWORD n; int rc;
+    BYTE *p = NULL; DWORD n = 0; int rc;
     rc = ew_remote_result(r, EW_OPEN, &want_write, sizeof want_write, &p, &n);
     if (rc == 0) {
         if (n != sizeof *meta) rc = -1;
