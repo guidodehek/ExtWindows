@@ -938,6 +938,10 @@ static int explorer_menu(int install, const wchar_t *exe)
        otherwise Explorer treats it as an ordinary verb and tries to open it. */
     r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
     if (r == ERROR_SUCCESS)
+        /* An explicit empty default value is important: without it Explorer may
+       treat this cascading-menu parent as a normal verb and try to execute it. */
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
+    if (r == ERROR_SUCCESS)
         r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"ExtWindows", sizeof(L"ExtWindows"));
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return 1;
