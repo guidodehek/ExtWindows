@@ -75,7 +75,7 @@ static void logline(const wchar_t *fmt, ...)
 /* ---- disks ---- */
 
 #define MAX_LOCKS 8
-typedef struct { HANDLE h; uint32_t sector; uint64_t base, len; } source;
+typedef struct { HANDLE h; uint32_t sector; uint64_t base, len; int write_allowed; } source;
 
 /* Raw disk handles are opened for overlapped I/O. Every worker request is
  * partition-relative; even sector-rounded read/modify/write spans are kept
@@ -123,7 +123,7 @@ static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
     int ok = 1;
     if (!len) return 0;
     if (!s->sector || (s->len && (off > s->len || len > s->len - off))) return -1;
-    if (write && !s->len) return -1;
+    if (write && (!s->len || !s->write_allowed)) return -1;
     if (off > UINT64_MAX - s->base) return -1;
     abs = s->base + off;
     if (len > UINT64_MAX - abs || abs + len > UINT64_MAX - (s->sector - 1)) return -1;
@@ -729,7 +729,7 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     for (i = 0; i < MAX_MOUNTS && !m; i++) if (!mounts[i].used) m = &mounts[i];
     if (!m) return -1;
     memset(m, 0, sizeof *m);
-    m->src = *src; m->disk = disk; m->base = src->base;
+    m->src = *src; m->src.write_allowed = write; m->disk = disk; m->base = src->base;
     if (disk >= 0) hide_raw_drive(m);
     if (write && disk >= 0) {
         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
@@ -896,6 +896,7 @@ static void rescan(void)
         whole.h = open_disk(disk, can_write, &whole.sector);
         if (whole.h == INVALID_HANDLE_VALUE && can_write) { can_write = 0; whole.h = open_disk(disk, 0, &whole.sector); }
         if (whole.h == INVALID_HANDLE_VALUE) continue;
+        whole.write_allowed = can_write;
         n = scan_linux_partitions(whole.h, found, MAX_PARTS);
         for (k = 0; k < n; k++) {
             source part = whole;
