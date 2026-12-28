@@ -615,9 +615,10 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     HANDLE logon = NULL, restricted = NULL;
     PSID local_sid = NULL, low_sid = NULL;
     BYTE sidbuf[SECURITY_MAX_SID_SIZE], usersbuf[SECURITY_MAX_SID_SIZE];
-    BYTE authbuf[SECURITY_MAX_SID_SIZE];
-    DWORD sidlen = sizeof sidbuf, userslen = sizeof usersbuf, authlen = sizeof authbuf;
-    SID_AND_ATTRIBUTES restrict_sids[3];
+    BYTE authbuf[SECURITY_MAX_SID_SIZE], worldbuf[SECURITY_MAX_SID_SIZE];
+    DWORD sidlen = sizeof sidbuf, userslen = sizeof usersbuf;
+    DWORD authlen = sizeof authbuf, worldlen = sizeof worldbuf;
+    SID_AND_ATTRIBUTES restrict_sids[4];
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
     STARTUPINFOW si;
@@ -665,10 +666,13 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     restrict_sids[1].Attributes = 0;
     restrict_sids[2].Sid = (PSID)authbuf;
     restrict_sids[2].Attributes = 0;
+    restrict_sids[3].Sid = (PSID)worldbuf;
+    restrict_sids[3].Attributes = 0;
     if (!CreateWellKnownSid(WinBuiltinUsersSid, NULL, restrict_sids[1].Sid, &userslen)
         || !CreateWellKnownSid(WinAuthenticatedUserSid, NULL, restrict_sids[2].Sid, &authlen)
+        || !CreateWellKnownSid(WinWorldSid, NULL, restrict_sids[3].Sid, &worldlen)
         || !CreateRestrictedToken(logon, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
-                                  3, restrict_sids, &restricted)) goto fail;
+                                  4, restrict_sids, &restricted)) goto fail;
     {
         TOKEN_MANDATORY_LABEL integrity;
         DWORD integrity_size;
