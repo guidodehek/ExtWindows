@@ -45,7 +45,7 @@ test -f "$W/lib/libcom_err.a"
 
 mkdir -p dist
 echo "+ windres src/version.rc -> $W/extwindows-version.o"
-windres src/version.rc -O coff -o "$W/extwindows-version.o"
+${WINDRES:-windres} src/version.rc -O coff -o "$W/extwindows-version.o"
 echo "+ ${CC:-x86_64-w64-mingw32-gcc} -> dist/ExtWindows.exe"
 ${CC:-x86_64-w64-mingw32-gcc} -O2 -Wall -municode -static -s -D__USE_MINGW_ANSI_STDIO=0 -D_FILE_OFFSET_BITS=64 \
   -D_WIN32_WINNT=0x0A00 \
