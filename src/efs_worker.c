@@ -612,7 +612,7 @@ static int ew_pipe_client_is_worker(HANDLE pipe, DWORD expected_pid, PSID local_
 
 int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 {
-    HANDLE logon = NULL, restricted = NULL;
+    HANDLE logon = NULL, primary = NULL, restricted = NULL;
     PSID local_sid = NULL, low_sid = NULL;
     BYTE sidbuf[SECURITY_MAX_SID_SIZE], usersbuf[SECURITY_MAX_SID_SIZE];
     BYTE authbuf[SECURITY_MAX_SID_SIZE], worldbuf[SECURITY_MAX_SID_SIZE];
@@ -657,7 +657,9 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (r->pipe == INVALID_HANDLE_VALUE) { r->pipe = NULL; goto fail; }
 
     if (!LogonUserW(L"LocalService", L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE,
-                    LOGON32_PROVIDER_DEFAULT, &logon)) goto fail;
+                    LOGON32_PROVIDER_DEFAULT, &logon)
+        || !DuplicateTokenEx(logon, MAXIMUM_ALLOWED, NULL, SecurityImpersonation,
+                             TokenPrimary, &primary)) goto fail;
     /* Keep read access to standard Windows binaries and libraries while
        requiring both the LocalService and ordinary-user ACL checks. */
     restrict_sids[0].Sid = local_sid;
@@ -671,8 +673,10 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (!CreateWellKnownSid(WinBuiltinUsersSid, NULL, restrict_sids[1].Sid, &userslen)
         || !CreateWellKnownSid(WinAuthenticatedUserSid, NULL, restrict_sids[2].Sid, &authlen)
         || !CreateWellKnownSid(WinWorldSid, NULL, restrict_sids[3].Sid, &worldlen)
-        || !CreateRestrictedToken(logon, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
+        || !CreateRestrictedToken(primary, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
                                   4, restrict_sids, &restricted)) goto fail;
+    CloseHandle(primary); primary = NULL;
+    CloseHandle(logon); logon = NULL;
     {
         TOKEN_MANDATORY_LABEL integrity;
         DWORD integrity_size;
@@ -771,6 +775,7 @@ fail:
     if (r->process) { WaitForSingleObject(r->process, 5000); CloseHandle(r->process); }
     if (r->job) CloseHandle(r->job);
     if (restricted) CloseHandle(restricted);
+    if (primary) CloseHandle(primary);
     if (logon) CloseHandle(logon);
     if (low_sid) LocalFree(low_sid);
     if (sd) LocalFree(sd);
