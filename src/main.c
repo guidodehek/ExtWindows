@@ -611,7 +611,8 @@ static int unmount(volume *m, int force)
     p_FspFileSystemStopDispatcher(m->fsp);
     p_FspFileSystemDelete(m->fsp);
     ENTER(m);
-    if (efs_sync(&m->v)) logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
+    if (efs_remote_sync(&m->worker))
+        logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
     LEAVE(m);
     if (force) {
         handle *h = (handle *)m->open_files;
@@ -626,12 +627,13 @@ static int unmount(volume *m, int force)
     }
     {
         uint8_t uuid[16];
-        if (raw_read(&m->src, 1024 + 0x68, uuid, 16) || memcmp(uuid, m->uuid, 16)) {
+        if (efs_remote_uuid(&m->worker, uuid) || memcmp(uuid, m->uuid, 16)) {
             logline(L"the partition changed or is gone; nothing more is written to it");
-            m->dev.write_failed = 1;
+            (void)efs_remote_set_write_failed(&m->worker);
         }
     }
-    efs_close(&m->v);
+    /* The worker performs efs_close and is gone before the broker releases its disk handle. */
+    efs_remote_stop(&m->worker);
     while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);
     CloseHandle(m->src.h);
     restore_raw_drive(m);
@@ -645,18 +647,17 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
 {
     FSP_FSCTL_VOLUME_PARAMS p;
     volume *m = NULL;
-    uint8_t sb[1024];
+    efs_worker_meta meta;
     uint32_t serial;
     DWORD drives = GetLogicalDrives();
-    int i, letter;
+    int i, letter, volume_lock_initialized = 0, rc;
     NTSTATUS r;
 
+    if (!src->len || src->base % src->sector || src->len % src->sector) return -1;
     for (i = 0; i < MAX_MOUNTS && !m; i++) if (!mounts[i].used) m = &mounts[i];
     if (!m) return -1;
     memset(m, 0, sizeof *m);
     m->src = *src; m->disk = disk; m->base = src->base;
-    m->dev.read = dev_read; m->dev.write = dev_write; m->dev.flush = dev_flush; m->dev.ctx = &m->src;
-    if (raw_read(&m->src, 1024, sb, sizeof sb)) return -1;
     if (disk >= 0) hide_raw_drive(m);
     if (write && disk >= 0) {
         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
@@ -665,15 +666,29 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
             logline(L"disk %d: another program holds the volume, mounting read-only", disk);
         }
     }
-    if (efs_open(&m->v, &m->dev, write)) {
-        logline(L"disk %d offset %llu: unsupported or damaged file system", disk, (unsigned long long)src->base);
+
+    /* The filesystem parser runs only in the restricted worker. The broker
+       passes it a pipe-backed efs_dev; no physical-disk HANDLE is inherited. */
+    if (efs_remote_start(&m->worker, broker_disk_io, &m->src)) {
+        logline(L"disk %d: could not start the restricted filesystem worker", disk);
         goto unlock;
     }
-    if (m->v.replayed) logline(L"disk %d: completed the changes that were interrupted last time", disk);
-    if (write && !m->v.writable) logline(L"disk %d: mounting read-only, the volume %hs", disk, m->v.why_ro);
-    memcpy(m->uuid, sb + 0x68, 16);
-    memcpy(&serial, sb + 0x68, 4);
-    MultiByteToWideChar(CP_UTF8, 0, (char *)sb + 0x78, (int)strnlen((char *)sb + 0x78, 16), m->label, 16);
+    memset(&meta, 0, sizeof meta);
+    rc = efs_remote_open(&m->worker, write, &meta);
+    if (rc != EFS_OK) {
+        logline(L"disk %d offset %llu: unsupported or damaged file system (worker result %d)",
+                disk, (unsigned long long)src->base, rc);
+        goto worker_fail;
+    }
+    m->writable = meta.writable;
+    m->replayed = meta.replayed;
+    memcpy(m->uuid, meta.uuid, sizeof m->uuid);
+    if (m->replayed) logline(L"disk %d: completed the changes that were interrupted last time", disk);
+    if (write && !m->writable)
+        logline(L"disk %d: mounting read-only, the volume %hs", disk, meta.why_ro);
+    memcpy(&serial, m->uuid, sizeof serial);
+    MultiByteToWideChar(CP_UTF8, 0, meta.label, (int)strnlen(meta.label, 16), m->label, 16);
+    m->label[16] = 0;
 
     memset(&p, 0, sizeof p);
     p.Version = sizeof p;
@@ -686,12 +701,13 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     p.CasePreservedNames = 1;
     p.UnicodeOnDisk = 1;
     p.PersistentAcls = 1;
-    p.ReadOnlyVolume = !m->v.writable;
+    p.ReadOnlyVolume = !m->writable;
     p.PostCleanupWhenModifiedOnly = 1;
     p.UmFileContextIsUserContext2 = 1;     /* op_open allocates per handle */
     wcscpy(p.FileSystemName, L"ext4");
 
     InitializeCriticalSection(&m->lock);
+    volume_lock_initialized = 1;
     r = p_FspFileSystemCreate((PWSTR)L"" FSP_FSCTL_DISK_DEVICE_NAME, &p, &ops, &m->fsp);
     if (!NT_SUCCESS(r)) { logline(L"WinFsp create failed: 0x%08lx", (unsigned long)r); goto fail; }
     m->fsp->UserContext = m;
@@ -709,16 +725,19 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     if (NT_SUCCESS(r)) r = p_FspFileSystemStartDispatcher(m->fsp, 0);
     if (!NT_SUCCESS(r)) {
         logline(L"mount failed: 0x%08lx", (unsigned long)r);
-        p_FspFileSystemDelete(m->fsp);
+        if (m->fsp) p_FspFileSystemDelete(m->fsp);
         goto fail;
     }
     m->used = m->seen = 1;
     logline(L"mounted disk %d offset %llu as %ls (%ls)", disk, (unsigned long long)src->base, m->letter,
-            m->v.writable ? L"read-write" : L"read-only");
+            m->writable ? L"read-write" : L"read-only");
     return 0;
 fail:
-    efs_close(&m->v);
-    DeleteCriticalSection(&m->lock);
+    efs_remote_stop(&m->worker);
+    if (volume_lock_initialized) DeleteCriticalSection(&m->lock);
+    goto unlock;
+worker_fail:
+    efs_remote_stop(&m->worker);
 unlock:
     while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);
     restore_raw_drive(m);
@@ -732,7 +751,7 @@ static void sync_all(void)
         volume *m = &mounts[i];
         if (!m->used) continue;
         ENTER(m);
-        if (efs_sync(&m->v)) logline(L"%ls: could not save changes to disk", m->letter);
+        if (efs_remote_sync(&m->worker)) logline(L"%ls: could not save changes to disk", m->letter);
         LEAVE(m);
     }
 }
@@ -753,7 +772,46 @@ static HANDLE open_disk(int disk, int write, uint32_t *sector)
     return h;
 }
 
-/* Mount new ext partitions, unmount the ones that have gone. */
+static const GUID linux_partition_guid =
+    {0x0fc63daf, 0x8483, 0x4772, {0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4}};
+
+/* Partition-table interpretation is performed by Windows. The parser worker
+ * is given one Linux-typed partition at a time, never an entire physical disk. */
+static int linux_partition(const PARTITION_INFORMATION_EX *p)
+{
+    if (p->PartitionStyle == PARTITION_STYLE_MBR) return p->Mbr.PartitionType == 0x83;
+    return p->PartitionStyle == PARTITION_STYLE_GPT
+        && IsEqualGUID(&p->Gpt.PartitionType, &linux_partition_guid);
+}
+
+static int scan_linux_partitions(HANDLE disk, ext_vol *out, int max)
+{
+    DWORD bytes = sizeof(DRIVE_LAYOUT_INFORMATION_EX) + 256 * sizeof(PARTITION_INFORMATION_EX);
+    DRIVE_LAYOUT_INFORMATION_EX *layout = (DRIVE_LAYOUT_INFORMATION_EX *)malloc(bytes);
+    DWORD got = 0, i;
+    int count = 0;
+    if (!layout) return 0;
+    if (!DeviceIoControl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
+                         layout, bytes, &got, NULL)) { free(layout); return 0; }
+    for (i = 0; i < layout->PartitionCount && count < max; i++) {
+        const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[i];
+        uint64_t off, len;
+        if (!p->PartitionNumber || !p->PartitionLength.QuadPart || !linux_partition(p)
+            || p->StartingOffset.QuadPart < 0 || p->PartitionLength.QuadPart < 0) continue;
+        off = (uint64_t)p->StartingOffset.QuadPart;
+        len = (uint64_t)p->PartitionLength.QuadPart;
+        if (!len || off > UINT64_MAX - len) continue;
+        memset(&out[count], 0, sizeof out[count]);
+        out[count].off = off; out[count].len = len; out[count].part = (int)p->PartitionNumber;
+        count++;
+    }
+    free(layout);
+    return count;
+}
+
+/* Discover Linux-typed partitions without reading their filesystem metadata in
+ * the privileged service. All ext superblock and libext2fs parsing happens in
+ * the isolated worker after a partition-bounded pipe has been established. */
 static void rescan(void)
 {
     static ext_vol found[MAX_PARTS];
@@ -766,21 +824,26 @@ static void rescan(void)
         whole.h = open_disk(disk, can_write, &whole.sector);
         if (whole.h == INVALID_HANDLE_VALUE && can_write) { can_write = 0; whole.h = open_disk(disk, 0, &whole.sector); }
         if (whole.h == INVALID_HANDLE_VALUE) continue;
-        n = ext_scan(raw_read, &whole, whole.sector, found, MAX_PARTS);
+        n = scan_linux_partitions(whole.h, found, MAX_PARTS);
         for (k = 0; k < n; k++) {
             source part = whole;
+            volume *same = NULL, *have = NULL;
             uint8_t uuid[16];
-            volume *have = NULL;
             part.base = found[k].off; part.len = found[k].len;
-            if (raw_read(&part, 1024 + 0x68, uuid, 16)) continue;
-            for (i = 0; i < MAX_MOUNTS; i++)
-                if (mounts[i].used && mounts[i].disk == disk && mounts[i].base == part.base
-                    && !memcmp(mounts[i].uuid, uuid, 16)) have = &mounts[i];
-            if (have) {
-                uint8_t probe[16];
-                if (!raw_read(&have->src, 1024 + 0x68, probe, 16)) { have->seen = 1; continue; }
-                unmount(have, 1);
+            if (part.base % part.sector || part.len % part.sector || part.len < 2048) continue;
+
+            for (i = 0; i < MAX_MOUNTS; i++) {
+                if (!mounts[i].used || mounts[i].disk != disk || mounts[i].base != part.base) continue;
+                same = &mounts[i];
+                if (mounts[i].src.len == part.len
+                    && !efs_remote_uuid(&mounts[i].worker, uuid)
+                    && !memcmp(mounts[i].uuid, uuid, sizeof uuid))
+                    have = &mounts[i];
+                break;
             }
+            if (have) { have->seen = 1; continue; }
+            if (same) unmount(same, 1);
+
             if (!DuplicateHandle(GetCurrentProcess(), whole.h, GetCurrentProcess(), &part.h, 0, FALSE,
                                  DUPLICATE_SAME_ACCESS)) continue;
             if (mount(&part, disk, NULL, can_write)) CloseHandle(part.h);
