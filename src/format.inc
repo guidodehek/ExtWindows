@@ -104,7 +104,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             goto out;
         }
         /* Ignore CR/LF, but require the exact word FORMAT. */
-        answer[wcscspn(answer, L"\\r\\n")] = 0;
+        answer[wcscspn(answer, L"\r\n")] = 0;
         if (wcscmp(answer, L"FORMAT")) {
             wprintf(L"Cancelled.\n");
             goto out;
