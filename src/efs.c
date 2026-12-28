@@ -712,7 +712,7 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
     if (ext2fs_read_inode(v->fs, n.parent, &parent)) return EFS_IO;
     if (parent.i_flags & (EXT2_IMMUTABLE_FL | 0x800)) return EFS_DENIED;
     changed(v);
-    if ((r = ext2fs_new_inode(v->fs, n.parent, isdir ? LINUX_S_IFDIR | 0755 : LINUX_S_IFREG | 0644, 0, &ino)))
+    if ((r = ext2fs_new_inode(v->fs, n.parent, isdir ? LINUX_S_IFDIR | 0777 : LINUX_S_IFREG | 0777, 0, &ino)))
         return err(r);
     if (isdir) {
         r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
@@ -720,11 +720,13 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
             r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
         if (r) return err(r);
         if (ext2fs_read_inode(v->fs, ino, &in)) return EFS_IO;
+        in.i_mode = LINUX_S_IFDIR | 0777;
+        if (ext2fs_write_inode(v->fs, ino, &in)) return EFS_IO;
     } else {
         if ((r = link_entry(v, n.parent, n.name, ino, EXT2_FT_REG_FILE))) return err(r);
         ext2fs_inode_alloc_stats2(v->fs, ino, 1, 0);
         memset(&in, 0, sizeof in);
-        in.i_mode = LINUX_S_IFREG | 0644;
+        in.i_mode = LINUX_S_IFREG | 0777;
         in.i_links_count = 1;
         if (ext2fs_has_feature_extents(v->fs->super)) {
             ext2_extent_handle_t h;
