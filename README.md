@@ -190,8 +190,9 @@ access to physical disks and the WinFsp mount device. Filesystem metadata is
 not parsed in that LocalSystem process during automatic mounting.
 
 For each eligible partition, the service starts a separate filesystem worker
-under a restricted **LocalService** token. The worker performs the ext2/3/4
-probing, libext2fs operations, journal handling and directory/file parsing. It
+under a restricted, **low-integrity LocalService** token with its privileges
+disabled and a restrictive SID list. The worker performs the ext2/3/4 probing,
+libext2fs operations, journal handling and directory/file parsing. It
 receives no physical-disk handle (the child is started without inherited
 handles). It can request block I/O only through a private, per-worker named
 pipe. The service verifies the connected process identity and restricted
