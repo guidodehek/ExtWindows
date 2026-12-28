@@ -133,9 +133,11 @@ out:
 
 static int interactive_format(void)
 {
-    wchar_t fs[16];
-    int disk, type;
+    wchar_t fs[16], label_w[64] = {0};
+    char label[64] = {0};
+    int disk, type, label_bytes;
     unsigned number;
+    size_t label_len;
     wprintf(L"Select the partition to format. Only Linux-type partitions are eligible.\n\n");
     list_partitions();
     wprintf(L"\nDisk number: ");
@@ -144,12 +146,32 @@ static int interactive_format(void)
     if (wscanf(L"%u", &number) != 1 || !number) return 1;
     wprintf(L"Filesystem (ext2, ext3, ext4): ");
     if (wscanf(L"%15s", fs) != 1) return 1;
-    /* wscanf leaves the Enter key newline pending. Consume the rest of this line
-       so do_format() can wait for a fresh FORMAT confirmation with fgetws(). */
+    /* wscanf leaves the Enter key newline pending. Consume it before line input. */
     { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
     type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
     if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
-    return do_format(disk, number, type, "", 0);
+
+    wprintf(L"Label (optional, max 16 UTF-8 bytes): ");
+    if (!fgetws(label_w, sizeof label_w / sizeof label_w[0], stdin)) return 1;
+    label_len = wcscspn(label_w, L"\r\n");
+    if (label_w[label_len] != 0) {
+        label_w[label_len] = 0;
+    } else if (label_len == sizeof label_w / sizeof label_w[0] - 1 && !feof(stdin)) {
+        int ch;
+        while ((ch = getwchar()) != L'\n' && ch != WEOF) { }
+        wprintf(L"Label is too long.\n");
+        return 1;
+    }
+    if (wcschr(label_w, L'"') || wcschr(label_w, L'\\')) {
+        wprintf(L"Label cannot contain quotes or backslashes.\n");
+        return 1;
+    }
+    label_bytes = WideCharToMultiByte(CP_UTF8, 0, label_w, -1, label, sizeof label, NULL, NULL);
+    if (!label_bytes || label_bytes > 17) {
+        wprintf(L"Label must be at most 16 bytes when encoded as UTF-8.\n");
+        return 1;
+    }
+    return do_format(disk, number, type, label, 0);
 }
 
 /* relaunches itself elevated in its own console window when needed */
