@@ -26,9 +26,11 @@ ExtWindows.exe mount C:\test\linux.img X:
 
 ## Install
 
-Run `install.cmd` as an administrator. The installer registers the ExtWindows service
-and adds the installed executable directory to the system PATH. The service automatically
-mounts detected ext partitions using the first available drive letter from `L:` onward.
+Run `install.cmd` as an administrator. The installer registers the ExtWindows service,
+adds the installed executable directory to the system PATH, and adds a machine-wide
+**ExtWindows** drive context menu with a **Version** submenu command (initial test).
+The service automatically mounts detected ext partitions using the first available
+drive letter from `L:` onward.
 
 ```console
 ExtWindows.exe install [--current-user] [--read-only]
