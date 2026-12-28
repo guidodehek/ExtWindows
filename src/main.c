@@ -1,0 +1,932 @@
+/* ext4mount - shows ext2/3/4 partitions as read-only drive letters through WinFsp.
+   SPDX-License-Identifier: GPL-3.0-or-later
+   WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+   https://github.com/winfsp/winfsp */
+/* mingw shim for the MSVC-oriented WinFsp headers */
+#include <assert.h>
+#define WIN32_NO_STATUS
+#include <windows.h>
+#undef WIN32_NO_STATUS
+#undef _ReadWriteBarrier
+#include <winfsp/winfsp.h>
+#include <winioctl.h>
+#include <dbt.h>
+#include <sddl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include "efs.h"
+#include "ext.h"
+
+#define SERVICE L"Ext4Mount"
+#define MAX_MOUNTS 24
+#define MAX_PARTS 64
+
+/* ---- WinFsp, loaded from its install directory (never from the search path) ---- */
+
+#define API_LIST(X) X(FspFileSystemCreate) X(FspFileSystemSetMountPoint) X(FspFileSystemStartDispatcher) \
+    X(FspFileSystemStopDispatcher) X(FspFileSystemDelete) X(FspFileSystemAddDirInfo)
+#define DECL(n) static __typeof__(n) *p_##n;
+API_LIST(DECL)
+
+static int load_winfsp(void)
+{
+    wchar_t dir[MAX_PATH], dll[MAX_PATH + 32];
+    DWORD size = sizeof dir;
+    HMODULE m;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinFsp", L"InstallDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY,
+                     NULL, dir, &size)) return -1;
+    _snwprintf(dll, MAX_PATH + 31, L"%lsbin\\winfsp-x64.dll", dir);
+    dll[MAX_PATH + 31] = 0;
+    if (!(m = LoadLibraryW(dll))) return -1;
+#define LOAD(n) if (!(p_##n = (__typeof__(n) *)(void *)GetProcAddress(m, #n))) return -1;
+    API_LIST(LOAD)
+    return 0;
+}
+
+static void logline(const wchar_t *fmt, ...)
+{
+    wchar_t path[MAX_PATH], *slash;
+    SYSTEMTIME t;
+    va_list ap;
+    FILE *f;
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH - 16);
+    va_start(ap, fmt);
+    vfwprintf(stderr, fmt, ap); fputwc(L'\n', stderr);
+    va_end(ap);
+    if (!n || n >= MAX_PATH - 16 || !(slash = wcsrchr(path, L'\\'))) return;
+    wcscpy(slash + 1, L"ext4mount.log");
+    if (!(f = _wfopen(path, L"a, ccs=UTF-8"))) return;
+    GetLocalTime(&t);
+    fwprintf(f, L"%04u-%02u-%02u %02u:%02u:%02u ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    va_start(ap, fmt);
+    vfwprintf(f, fmt, ap); fputwc(L'\n', f);
+    va_end(ap);
+    fclose(f);
+}
+
+/* ---- disks ---- */
+
+#define MAX_LOCKS 8
+typedef struct { HANDLE h; uint32_t sector; uint64_t base, len; } source;
+
+/* All transfers are whole sectors; partial writes read the edges first. len 0 = unbounded (images, scanning). */
+static int raw_io(source *s, uint64_t off, void *buf, uint32_t len, int write)
+{
+    uint64_t abs, first, end;
+    uint8_t *tmp;
+    OVERLAPPED ov = {0};
+    DWORD got = 0, span;
+    int ok = 1;
+    if (s->len && (off > s->len || len > s->len - off)) return -1;
+    if (write && !s->len) return -1;
+    abs = s->base + off;
+    first = abs - abs % s->sector;
+    end = (abs + len + s->sector - 1) / s->sector * s->sector;
+    span = (DWORD)(end - first);
+    if (!(tmp = VirtualAlloc(NULL, span, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return -1;
+    ov.Offset = (DWORD)first; ov.OffsetHigh = (DWORD)(first >> 32);
+    if (!write || first != abs || end != abs + len)
+        ok = ReadFile(s->h, tmp, span, &got, &ov) && got >= abs - first + len;
+    if (ok && write) {
+        memcpy(tmp + (abs - first), buf, len);
+        memset(&ov, 0, sizeof ov);
+        ov.Offset = (DWORD)first; ov.OffsetHigh = (DWORD)(first >> 32);
+        ok = WriteFile(s->h, tmp, span, &got, &ov) && got == span;
+    } else if (ok) memcpy(buf, tmp + (abs - first), len);
+    VirtualFree(tmp, 0, MEM_RELEASE);
+    return ok ? 0 : -1;
+}
+
+static int raw_read(void *ctx, uint64_t off, void *buf, uint32_t len) { return raw_io(ctx, off, buf, len, 0); }
+
+static int dev_read(efs_dev *d, uint64_t off, void *buf, uint32_t len) { return raw_io(d->ctx, off, buf, len, 0); }
+static int dev_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
+{
+    if (raw_io(d->ctx, off, (void *)buf, len, 1)) { logline(L"write error %lu", GetLastError()); return -1; }
+    return 0;
+}
+static int dev_flush(efs_dev *d) { return FlushFileBuffers(((source *)d->ctx)->h) ? 0 : -1; }
+
+/* Windows refuses raw writes underneath a mounted volume, even a RAW one. Lock and dismount
+   any volume lying over the partition and keep it that way while we use the area. */
+static int lock_volumes(int disk, uint64_t base, uint64_t len, HANDLE *held)
+{
+    wchar_t name[MAX_PATH];
+    HANDLE find = FindFirstVolumeW(name, MAX_PATH), h;
+    int n = 0, ok = 1;
+    if (find == INVALID_HANDLE_VALUE) return -1;
+    do {
+        union { VOLUME_DISK_EXTENTS v; BYTE b[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]; } x;
+        size_t l = wcslen(name);
+        DWORD got, i;
+        int over = 0;
+        if (l && name[l - 1] == L'\\') name[l - 1] = 0;
+        h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &x, sizeof x, &got, NULL))
+            for (i = 0; i < x.v.NumberOfDiskExtents; i++) {
+                const DISK_EXTENT *e = &x.v.Extents[i];
+                if ((int)e->DiskNumber == disk && (uint64_t)e->StartingOffset.QuadPart < base + len
+                    && (uint64_t)e->StartingOffset.QuadPart + e->ExtentLength.QuadPart > base) over = 1;
+            }
+        if (over && n < MAX_LOCKS
+            && DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &got, NULL)
+            && DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &got, NULL)) { held[n++] = h; continue; }
+        if (over) ok = 0;
+        CloseHandle(h);
+    } while (FindNextVolumeW(find, name, MAX_PATH));
+    FindVolumeClose(find);
+    if (ok) return n;
+    while (n) CloseHandle(held[--n]);
+    return -1;
+}
+
+/* ---- one mounted volume ---- */
+
+typedef struct {
+    int used, seen, disk, nlocks;
+    uint64_t base;
+    uint8_t uuid[16];
+    source src;
+    efs_dev dev;
+    efs v;
+    CRITICAL_SECTION lock;       /* the library is not thread safe */
+    HANDLE locks[MAX_LOCKS];
+    FSP_FILE_SYSTEM *fsp;
+    wchar_t label[17], letter[3];
+} volume;
+
+static volume mounts[MAX_MOUNTS];
+static PSECURITY_DESCRIPTOR security[2];     /* read-only, writable */
+static ULONG security_len[2];
+static int allow_write = 1;
+
+static UINT64 filetime(int64_t unix_time)
+{
+    return unix_time < -11644473600LL ? 0 : (UINT64)(unix_time + 11644473600LL) * 10000000u;
+}
+
+#define VOL(fs) ((volume *)(fs)->UserContext)
+
+typedef struct { uint32_t ino, epoch; int locked, isdir; } handle;
+
+static NTSTATUS status(int e)
+{
+    switch (e) {
+    case EFS_OK: return STATUS_SUCCESS;
+    case EFS_NOENT: return STATUS_OBJECT_NAME_NOT_FOUND;
+    case EFS_NOPATH: return STATUS_OBJECT_PATH_NOT_FOUND;
+    case EFS_EXIST: return STATUS_OBJECT_NAME_COLLISION;
+    case EFS_NOTEMPTY: return STATUS_DIRECTORY_NOT_EMPTY;
+    case EFS_NOSPACE: return STATUS_DISK_FULL;
+    case EFS_RDONLY: return STATUS_MEDIA_WRITE_PROTECTED;
+    case EFS_DENIED: return STATUS_ACCESS_DENIED;
+    case EFS_NAMEBAD: return STATUS_OBJECT_NAME_INVALID;
+    default: return STATUS_DISK_CORRUPT_ERROR;
+    }
+}
+
+static int info(volume *m, uint32_t ino, FSP_FSCTL_FILE_INFO *fi)
+{
+    efs_stat st;
+    if (efs_getattr(&m->v, ino, &st)) return EFS_IO;
+    memset(fi, 0, sizeof *fi);
+    fi->FileAttributes = LINUX_S_ISDIR(st.mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (LINUX_S_ISREG(st.mode)) fi->FileSize = st.size;
+    fi->AllocationSize = (fi->FileSize + 4095) / 4096 * 4096;
+    fi->CreationTime = fi->LastAccessTime = fi->LastWriteTime = fi->ChangeTime = filetime(st.mtime);
+    fi->IndexNumber = ino;
+    return EFS_OK;
+}
+
+static int lookup(volume *m, const wchar_t *name, efs_node *n)
+{
+    return efs_lookup(&m->v, (const u16 *)name, wcslen(name), n);
+}
+
+static handle *new_handle(volume *m, const efs_node *n)
+{
+    handle *h = malloc(sizeof *h);
+    efs_stat st;
+    if (!h || efs_getattr(&m->v, n->ino, &st)) { free(h); return NULL; }
+    h->ino = n->ino;
+    h->epoch = efs_epoch(&m->v, n->ino);
+    h->isdir = LINUX_S_ISDIR(st.mode);
+    h->locked = efs_locked(&m->v, n);
+    return h;
+}
+
+/* the file behind this handle has been deleted and its inode may be in use again */
+static int stale(volume *m, const handle *h) { return h->epoch != efs_epoch(&m->v, h->ino); }
+
+static NTSTATUS copy_security(volume *m, PSECURITY_DESCRIPTOR out, SIZE_T *size)
+{
+    int w = m->v.writable;
+    if (!size) return STATUS_SUCCESS;
+    if (*size < security_len[w]) { *size = security_len[w]; return STATUS_BUFFER_OVERFLOW; }
+    *size = security_len[w];
+    if (out) memcpy(out, security[w], security_len[w]);
+    return STATUS_SUCCESS;
+}
+
+#define ENTER(m) EnterCriticalSection(&(m)->lock)
+#define LEAVE(m) LeaveCriticalSection(&(m)->lock)
+
+static NTSTATUS op_volume_info(FSP_FILE_SYSTEM *fs, FSP_FSCTL_VOLUME_INFO *vi)
+{
+    volume *m = VOL(fs);
+    size_t n = wcslen(m->label);
+    uint64_t total, avail;
+    ENTER(m); efs_space(&m->v, &total, &avail); LEAVE(m);
+    vi->TotalSize = total;
+    vi->FreeSize = avail;
+    vi->VolumeLabelLength = (UINT16)(n * sizeof(WCHAR));
+    memcpy(vi->VolumeLabel, m->label, n * sizeof(WCHAR));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS op_security_by_name(FSP_FILE_SYSTEM *fs, PWSTR name, PUINT32 attr,
+                                    PSECURITY_DESCRIPTOR sd, SIZE_T *size)
+{
+    volume *m = VOL(fs);
+    efs_node n;
+    FSP_FSCTL_FILE_INFO fi;
+    int r;
+    ENTER(m);
+    r = lookup(m, name, &n);
+    if (!r) r = info(m, n.ino, &fi);
+    LEAVE(m);
+    if (r) return status(r);
+    if (attr) *attr = fi.FileAttributes;
+    return copy_security(m, sd, size);
+}
+
+static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 access,
+                        PVOID *ctx, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    efs_node n;
+    handle *h = NULL;
+    int r;
+    (void)options; (void)access;
+    ENTER(m);
+    r = lookup(m, name, &n);
+    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
+    LEAVE(m);
+    if (r) { free(h); return status(r); }
+    *ctx = h;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 access, UINT32 attr,
+                          PSECURITY_DESCRIPTOR sd, UINT64 alloc, PVOID *ctx, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    efs_node n;
+    handle *h = NULL;
+    int r;
+    (void)access; (void)attr; (void)sd; (void)alloc;
+    ENTER(m);
+    r = efs_create(&m->v, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
+    if (!r && (!(h = new_handle(m, &n)) || info(m, n.ino, fi))) r = EFS_IO;
+    LEAVE(m);
+    if (r) { free(h); return status(r); }
+    *ctx = h;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS op_overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, BOOLEAN replace,
+                             UINT64 alloc, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    int r;
+    (void)attr; (void)replace; (void)alloc;
+    ENTER(m);
+    r = h->locked || stale(m, h) ? EFS_DENIED : efs_truncate(&m->v, h->ino, 0);
+    if (!r) r = info(m, h->ino, fi);
+    LEAVE(m);
+    return status(r);
+}
+
+/* Windows asks for deletion when the last handle of a doomed file is cleaned up. */
+static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
+{
+    volume *m = VOL(fs);
+    (void)ctx;
+    ENTER(m);
+    if ((flags & FspCleanupDelete) && name) {
+        int r = efs_remove(&m->v, (const u16 *)name, wcslen(name));
+        if (r) logline(L"%ls: delete of %ls failed (%d)", m->letter, name, r);
+    }
+    LEAVE(m);
+}
+
+static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx) { (void)fs; free(ctx); }
+
+static NTSTATUS op_read(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG done)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    uint32_t got = 0;
+    int r;
+    ENTER(m);
+    r = stale(m, h) ? EFS_DENIED : efs_read(&m->v, h->ino, off, buf, len, &got);
+    LEAVE(m);
+    if (r) return status(r);
+    if (!got && len) return STATUS_END_OF_FILE;
+    *done = got;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS op_write(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len,
+                         BOOLEAN to_end, BOOLEAN constrained, PULONG done, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    efs_stat st;
+    int r;
+    ENTER(m);
+    r = h->locked || stale(m, h) ? EFS_DENIED : efs_getattr(&m->v, h->ino, &st);
+    if (!r) {
+        if (to_end) off = st.size;
+        if (constrained) {            /* paging I/O may not grow the file */
+            if (off >= st.size) len = 0;
+            else if (len > st.size - off) len = (ULONG)(st.size - off);
+        }
+        r = efs_write(&m->v, h->ino, off, buf, len);
+    }
+    if (!r) { *done = len; r = info(m, h->ino, fi); }
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_flush(FSP_FILE_SYSTEM *fs, PVOID ctx, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    int r;
+    ENTER(m);
+    r = efs_sync(&m->v);
+    if (!r && h) r = stale(m, h) ? EFS_DENIED : info(m, h->ino, fi);
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_file_info(FSP_FILE_SYSTEM *fs, PVOID ctx, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    int r;
+    ENTER(m); r = stale(m, h) ? EFS_DENIED : info(m, h->ino, fi); LEAVE(m);
+    return status(r);
+}
+
+/* Only the modification time is stored; attributes have no ext equivalent. */
+static NTSTATUS op_basic_info(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, UINT64 created, UINT64 accessed,
+                              UINT64 written, UINT64 change, FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    int r = EFS_OK;
+    (void)attr; (void)created; (void)accessed; (void)change;
+    ENTER(m);
+    if (stale(m, h)) r = EFS_DENIED;
+    else if (written && !h->locked)
+        r = efs_set_mtime(&m->v, h->ino, (int64_t)(written / 10000000u) - 11644473600LL);
+    if (!r) r = info(m, h->ino, fi);
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_file_size(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT64 size, BOOLEAN allocation,
+                             FSP_FSCTL_FILE_INFO *fi)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    efs_stat st;
+    int r;
+    ENTER(m);
+    r = stale(m, h) ? EFS_DENIED : efs_getattr(&m->v, h->ino, &st);
+    if (!r && (allocation ? size < st.size : size != st.size))
+        r = h->locked ? EFS_DENIED : efs_truncate(&m->v, h->ino, size);
+    if (!r) r = info(m, h->ino, fi);
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_can_delete(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name)
+{
+    volume *m = VOL(fs);
+    efs_node n;
+    int r;
+    (void)ctx;
+    ENTER(m);
+    r = lookup(m, name, &n);
+    if (!r) r = efs_can_remove(&m->v, &n);
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_rename(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR from, PWSTR to, BOOLEAN replace)
+{
+    volume *m = VOL(fs);
+    int r;
+    (void)ctx;
+    ENTER(m);
+    r = efs_rename(&m->v, (const u16 *)from, wcslen(from), (const u16 *)to, wcslen(to), replace);
+    LEAVE(m);
+    return status(r);
+}
+
+static NTSTATUS op_security(FSP_FILE_SYSTEM *fs, PVOID ctx, PSECURITY_DESCRIPTOR sd, SIZE_T *size)
+{
+    (void)ctx;
+    return copy_security(VOL(fs), sd, size);
+}
+
+static NTSTATUS op_read_dir(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR pattern, PWSTR marker,
+                            PVOID buf, ULONG len, PULONG done)
+{
+    volume *m = VOL(fs);
+    handle *h = ctx;
+    const efs_dir *d;
+    efs_node dir, child;
+    size_t i;
+    union { FSP_FSCTL_DIR_INFO d; UINT8 b[sizeof(FSP_FSCTL_DIR_INFO) + EFS_NAME * sizeof(WCHAR)]; } e;
+    (void)pattern;
+
+    /* enough of a node for efs_child to resolve links found in this directory */
+    memset(&dir, 0, sizeof dir);
+    dir.ino = dir.entry = h->ino;
+    ENTER(m);
+    if (stale(m, h) || !(d = efs_readdir(&m->v, h->ino))) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
+    for (i = marker ? efs_after(d, (const u16 *)marker, wcslen(marker)) : 0; i < d->n; i++) {
+        size_t n = efs_len(d->e[i].name);
+        memset(&e, 0, sizeof e);
+        if (efs_child(&m->v, &dir, &d->e[i], &child) || info(m, child.ino, &e.d.FileInfo)) continue;
+        e.d.Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + n * sizeof(WCHAR));
+        memcpy(e.d.FileNameBuf, d->e[i].name, n * sizeof(WCHAR));
+        if (!p_FspFileSystemAddDirInfo(&e.d, buf, len, done)) goto full;
+    }
+    p_FspFileSystemAddDirInfo(NULL, buf, len, done);   /* end of directory */
+full:
+    LEAVE(m);
+    return STATUS_SUCCESS;
+}
+
+static FSP_FILE_SYSTEM_INTERFACE ops = {
+    .GetVolumeInfo = op_volume_info, .GetSecurityByName = op_security_by_name,
+    .Create = op_create, .Open = op_open, .Overwrite = op_overwrite, .Cleanup = op_cleanup, .Close = op_close,
+    .Read = op_read, .Write = op_write, .Flush = op_flush, .GetFileInfo = op_file_info,
+    .SetBasicInfo = op_basic_info, .SetFileSize = op_file_size, .CanDelete = op_can_delete,
+    .Rename = op_rename, .GetSecurity = op_security, .ReadDirectory = op_read_dir,
+};
+
+static void unmount(volume *m)
+{
+    if (!m->used) return;
+    logline(L"unmounting %ls", m->letter);
+    p_FspFileSystemStopDispatcher(m->fsp);
+    p_FspFileSystemDelete(m->fsp);
+    {
+        uint8_t uuid[16];
+        if (raw_read(&m->src, 1024 + 0x68, uuid, 16) || memcmp(uuid, m->uuid, 16)) {
+            logline(L"the partition changed or is gone; nothing more is written to it");
+            m->dev.write_failed = 1;
+        }
+    }
+    efs_close(&m->v);
+    while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);
+    CloseHandle(m->src.h);
+    DeleteCriticalSection(&m->lock);
+    memset(m, 0, sizeof *m);
+}
+
+/* Takes ownership of src.h on success. wanted is "X:" or NULL for the first free letter. */
+static int mount(const source *src, int disk, const wchar_t *wanted, int write)
+{
+    FSP_FSCTL_VOLUME_PARAMS p;
+    volume *m = NULL;
+    uint8_t sb[1024];
+    uint32_t serial;
+    DWORD drives = GetLogicalDrives();
+    int i, letter;
+    NTSTATUS r;
+
+    for (i = 0; i < MAX_MOUNTS && !m; i++) if (!mounts[i].used) m = &mounts[i];
+    if (!m) return -1;
+    memset(m, 0, sizeof *m);
+    m->src = *src; m->disk = disk; m->base = src->base;
+    m->dev.read = dev_read; m->dev.write = dev_write; m->dev.flush = dev_flush; m->dev.ctx = &m->src;
+    if (raw_read(&m->src, 1024, sb, sizeof sb)) return -1;
+    if (write && disk >= 0) {
+        m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
+        if (m->nlocks < 0) {
+            m->nlocks = 0; write = 0;
+            logline(L"disk %d: another program holds the volume, mounting read-only", disk);
+        }
+    }
+    if (efs_open(&m->v, &m->dev, write)) {
+        logline(L"disk %d offset %llu: unsupported or damaged file system", disk, (unsigned long long)src->base);
+        goto unlock;
+    }
+    if (m->v.replayed) logline(L"disk %d: completed the changes that were interrupted last time", disk);
+    if (write && !m->v.writable) logline(L"disk %d: mounting read-only, the volume %hs", disk, m->v.why_ro);
+    memcpy(m->uuid, sb + 0x68, 16);
+    memcpy(&serial, sb + 0x68, 4);
+    MultiByteToWideChar(CP_UTF8, 0, (char *)sb + 0x78, (int)strnlen((char *)sb + 0x78, 16), m->label, 16);
+
+    memset(&p, 0, sizeof p);
+    p.Version = sizeof p;
+    p.SectorSize = 4096;
+    p.SectorsPerAllocationUnit = 1;
+    p.MaxComponentLength = 255;
+    p.VolumeSerialNumber = serial;
+    p.FileInfoTimeout = 1000;
+    p.CaseSensitiveSearch = 1;
+    p.CasePreservedNames = 1;
+    p.UnicodeOnDisk = 1;
+    p.PersistentAcls = 1;
+    p.ReadOnlyVolume = !m->v.writable;
+    p.PostCleanupWhenModifiedOnly = 1;
+    p.UmFileContextIsUserContext2 = 1;     /* op_open allocates per handle */
+    wcscpy(p.FileSystemName, L"ext4");
+
+    InitializeCriticalSection(&m->lock);
+    r = p_FspFileSystemCreate((PWSTR)L"" FSP_FSCTL_DISK_DEVICE_NAME, &p, &ops, &m->fsp);
+    if (!NT_SUCCESS(r)) { logline(L"WinFsp create failed: 0x%08lx", (unsigned long)r); goto fail; }
+    m->fsp->UserContext = m;
+    if (wanted) {
+        wcsncpy(m->letter, wanted, 2);
+        r = p_FspFileSystemSetMountPoint(m->fsp, m->letter);
+    } else {
+        r = STATUS_OBJECT_NAME_COLLISION;
+        for (letter = 'L'; letter <= 'Z' && !NT_SUCCESS(r); letter++) {
+            if (drives & (1u << (letter - 'A'))) continue;
+            m->letter[0] = (wchar_t)letter; m->letter[1] = L':';
+            r = p_FspFileSystemSetMountPoint(m->fsp, m->letter);
+        }
+    }
+    if (NT_SUCCESS(r)) r = p_FspFileSystemStartDispatcher(m->fsp, 0);
+    if (!NT_SUCCESS(r)) {
+        logline(L"mount failed: 0x%08lx", (unsigned long)r);
+        p_FspFileSystemDelete(m->fsp);
+        goto fail;
+    }
+    m->used = m->seen = 1;
+    logline(L"mounted disk %d offset %llu as %ls (%ls)", disk, (unsigned long long)src->base, m->letter,
+            m->v.writable ? L"read-write" : L"read-only");
+    return 0;
+fail:
+    efs_close(&m->v);
+    DeleteCriticalSection(&m->lock);
+unlock:
+    while (m->nlocks) CloseHandle(m->locks[--m->nlocks]);
+    return -1;
+}
+
+static void sync_all(void)
+{
+    int i;
+    for (i = 0; i < MAX_MOUNTS; i++) {
+        volume *m = &mounts[i];
+        if (!m->used) continue;
+        ENTER(m);
+        if (efs_sync(&m->v)) logline(L"%ls: could not save changes to disk", m->letter);
+        LEAVE(m);
+    }
+}
+
+static HANDLE open_disk(int disk, int write, uint32_t *sector)
+{
+    wchar_t path[64];
+    DISK_GEOMETRY geo;
+    DWORD got;
+    HANDLE h;
+    _snwprintf(path, 64, L"\\\\.\\PhysicalDrive%d", disk);
+    h = CreateFileW(path, write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    *sector = 512;
+    if (h != INVALID_HANDLE_VALUE
+        && DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geo, sizeof geo, &got, NULL)
+        && geo.BytesPerSector >= 512 && geo.BytesPerSector <= 4096) *sector = geo.BytesPerSector;
+    return h;
+}
+
+/* Mount new ext partitions, unmount the ones that have gone. */
+static void rescan(void)
+{
+    static ext_vol found[MAX_PARTS];
+    int disk, i, k, n;
+
+    for (i = 0; i < MAX_MOUNTS; i++) mounts[i].seen = 0;
+    for (disk = 0; disk < 32; disk++) {
+        source whole = {0};
+        int can_write = allow_write;
+        whole.h = open_disk(disk, can_write, &whole.sector);
+        if (whole.h == INVALID_HANDLE_VALUE && can_write) { can_write = 0; whole.h = open_disk(disk, 0, &whole.sector); }
+        if (whole.h == INVALID_HANDLE_VALUE) continue;
+        n = ext_scan(raw_read, &whole, whole.sector, found, MAX_PARTS);
+        for (k = 0; k < n; k++) {
+            source part = whole;
+            uint8_t uuid[16];
+            volume *have = NULL;
+            part.base = found[k].off; part.len = found[k].len;
+            if (raw_read(&part, 1024 + 0x68, uuid, 16)) continue;
+            for (i = 0; i < MAX_MOUNTS; i++)
+                if (mounts[i].used && mounts[i].disk == disk && mounts[i].base == part.base
+                    && !memcmp(mounts[i].uuid, uuid, 16)) have = &mounts[i];
+            if (have) {
+                uint8_t probe[16];
+                if (!raw_read(&have->src, 1024 + 0x68, probe, 16)) { have->seen = 1; continue; }
+                unmount(have);
+            }
+            if (!DuplicateHandle(GetCurrentProcess(), whole.h, GetCurrentProcess(), &part.h, 0, FALSE,
+                                 DUPLICATE_SAME_ACCESS)) continue;
+            if (mount(&part, disk, NULL, can_write)) CloseHandle(part.h);
+        }
+        CloseHandle(whole.h);
+    }
+    for (i = 0; i < MAX_MOUNTS; i++) if (mounts[i].used && !mounts[i].seen) unmount(&mounts[i]);
+}
+
+/* The SID of the current process's user, as a string. */
+static int my_sid(wchar_t *out, size_t cap)
+{
+    HANDLE t;
+    union { TOKEN_USER u; BYTE b[256]; } info;
+    DWORD n;
+    wchar_t *s = NULL;
+    int rc = -1;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return -1;
+    if (GetTokenInformation(t, TokenUser, &info, sizeof info, &n) && ConvertSidToStringSidW(info.u.User.Sid, &s)) {
+        if (wcslen(s) < cap) { wcscpy(out, s); rc = 0; }
+        LocalFree(s);
+    }
+    CloseHandle(t);
+    return rc;
+}
+
+/* "*" means everyone logged on interactively, otherwise a user SID */
+static int valid_reader(const wchar_t *who)
+{
+    PSID sid;
+    if (!wcscmp(who, L"*")) return 1;
+    if (wcsncmp(who, L"S-1-", 4) || !ConvertStringSidToSidW(who, &sid)) return 0;
+    LocalFree(sid);
+    return 1;
+}
+
+static int prepare(const wchar_t *reader)
+{
+    wchar_t sddl[320];
+    int w;
+    if (load_winfsp()) { logline(L"WinFsp is not installed (https://winfsp.dev)"); return -1; }
+    if (!valid_reader(reader)) return -1;
+    /* the chosen user and elevated administrators: read/execute, or modify on writable volumes */
+    for (w = 0; w < 2; w++) {
+        const wchar_t *rights = w ? L"0x1301ff" : L"0x1200a9";
+        _snwprintf(sddl, 319, L"O:SYG:SYD:P(A;;FA;;;SY)(A;;%ls;;;BA)(A;;%ls;;;%ls)", rights, rights,
+                   wcscmp(reader, L"*") ? reader : L"IU");
+        sddl[319] = 0;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &security[w], &security_len[w]))
+            return -1;
+    }
+    return 0;
+}
+
+/* ---- service ---- */
+
+static SERVICE_STATUS_HANDLE status_handle;
+static HANDLE stop_event, rescan_event, suspend_event, suspended_event;
+static volatile LONG suspended;
+static const wchar_t *service_reader;
+
+static void report(DWORD state, DWORD error)
+{
+    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, 0, error, 0, 0, 30000 };
+    if (state == SERVICE_RUNNING) s.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT;
+    SetServiceStatus(status_handle, &s);
+}
+
+static DWORD WINAPI control(DWORD code, DWORD type, LPVOID data, LPVOID ctx)
+{
+    (void)data; (void)ctx;
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
+        report(SERVICE_STOP_PENDING, 0);
+        SetEvent(stop_event);
+    } else if (code == SERVICE_CONTROL_DEVICEEVENT) {
+        if (type == DBT_DEVICEARRIVAL || type == DBT_DEVICEREMOVECOMPLETE) SetEvent(rescan_event);
+    } else if (code == SERVICE_CONTROL_POWEREVENT) {
+        if (type == PBT_APMSUSPEND) {
+            InterlockedExchange(&suspended, 1);
+            ResetEvent(suspended_event);
+            SetEvent(suspend_event);
+            WaitForSingleObject(suspended_event, 15000);   /* hold off sleep until the disks are closed */
+        } else if (type == PBT_APMRESUMEAUTOMATIC) {
+            InterlockedExchange(&suspended, 0);
+            SetEvent(rescan_event);
+        }
+    } else if (code != SERVICE_CONTROL_INTERROGATE) return ERROR_CALL_NOT_IMPLEMENTED;
+    return NO_ERROR;
+}
+
+static void WINAPI service_main(DWORD argc, LPWSTR *argv)
+{
+    static const GUID disk_class = {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
+    DEV_BROADCAST_DEVICEINTERFACE_W filter = {0};
+    HANDLE wait[3];
+    HDEVNOTIFY notify;
+    int i;
+    (void)argc; (void)argv;
+
+    status_handle = RegisterServiceCtrlHandlerExW(SERVICE, control, NULL);
+    if (!status_handle) return;
+    report(SERVICE_START_PENDING, 0);
+    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rescan_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    suspend_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    suspended_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!suspend_event || !suspended_event || !stop_event || !rescan_event || !service_reader || prepare(service_reader)) { report(SERVICE_STOPPED, ERROR_SERVICE_DEPENDENCY_FAIL); return; }
+    filter.dbcc_size = sizeof filter;
+    filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    filter.dbcc_classguid = disk_class;
+    notify = RegisterDeviceNotificationW(status_handle, &filter, DEVICE_NOTIFY_SERVICE_HANDLE);
+    report(SERVICE_RUNNING, 0);
+    rescan();
+    wait[0] = stop_event; wait[1] = suspend_event; wait[2] = rescan_event;
+    for (;;) {
+        DWORD r = WaitForMultipleObjects(3, wait, FALSE, 5000);
+        if (r == WAIT_TIMEOUT) { sync_all(); continue; }
+        if (r == WAIT_OBJECT_0 + 1) {
+            for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i]);
+            SetEvent(suspended_event);
+            continue;
+        }
+        if (r != WAIT_OBJECT_0 + 2) break;
+        if (WaitForSingleObject(stop_event, 2000) == WAIT_OBJECT_0) break;  /* let the disk settle */
+        if (!suspended) rescan();
+    }
+    if (notify) UnregisterDeviceNotification(notify);
+    for (i = 0; i < MAX_MOUNTS; i++) unmount(&mounts[i]);
+    report(SERVICE_STOPPED, 0);
+}
+
+/* ---- install and uninstall (the only steps that need elevation) ---- */
+
+static int elevated(void)
+{
+    HANDLE t;
+    TOKEN_ELEVATION e = {0};
+    DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return 0;
+    if (!GetTokenInformation(t, TokenElevation, &e, sizeof e, &n)) e.TokenIsElevated = 0;
+    CloseHandle(t);
+    return e.TokenIsElevated != 0;
+}
+
+static int stop_service(SC_HANDLE s)
+{
+    SERVICE_STATUS st;
+    SERVICE_STATUS_PROCESS sp;
+    DWORD need;
+    HANDLE process = NULL;
+    int i, rc = -1;
+    if (QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwProcessId)
+        process = OpenProcess(SYNCHRONIZE, FALSE, sp.dwProcessId);
+    ControlService(s, SERVICE_CONTROL_STOP, &st);
+    for (i = 0; i < 200 && rc; i++) {
+        if (!QueryServiceStatus(s, &st) || st.dwCurrentState == SERVICE_STOPPED) rc = 0;
+        else Sleep(100);
+    }
+    if (process) {
+        if (!rc && WaitForSingleObject(process, 20000) != WAIT_OBJECT_0) rc = -1;
+        CloseHandle(process);
+    }
+    return rc;
+}
+
+static int setup(int install, const wchar_t *reader)
+{
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], *programs = NULL;
+    SC_HANDLE scm, s;
+    int rc = 1;
+
+    if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return 1;
+    if (!elevated()) {
+        SHELLEXECUTEINFOW se = {0};
+        DWORD code = 1;
+        se.cbSize = sizeof se;
+        se.fMask = SEE_MASK_NOCLOSEPROCESS;
+        se.lpVerb = L"runas";
+        se.lpFile = self;
+        _snwprintf(params, 255, install ? L"install %ls%ls" : L"uninstall", reader, allow_write ? L"" : L" --read-only");
+        params[255] = 0;
+        se.lpParameters = params;
+        se.nShow = SW_SHOW;
+        if (!ShellExecuteExW(&se) || !se.hProcess) return 1;
+        WaitForSingleObject(se.hProcess, INFINITE);
+        GetExitCodeProcess(se.hProcess, &code);
+        CloseHandle(se.hProcess);
+        wprintf(code ? L"Failed.\n" : L"Done.\n");
+        return (int)code;
+    }
+    if (install && load_winfsp()) {
+        MessageBoxW(NULL, L"Install WinFsp first (https://winfsp.dev), then run this again.", SERVICE, MB_OK);
+        return 1;
+    }
+    if (FAILED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &programs))) return 1;
+    _snwprintf(dir, MAX_PATH, L"%ls\\Ext4Mount", programs);
+    _snwprintf(exe, MAX_PATH, L"%ls\\ext4mount.exe", dir);
+    _snwprintf(command, MAX_PATH + 255, L"\"%ls\" service %ls%ls", exe, install ? reader : L"*",
+               allow_write ? L"" : L" --read-only");
+    command[MAX_PATH + 255] = 0;
+    CoTaskMemFree(programs);
+
+    if (!(scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS))) return 1;
+    s = OpenServiceW(scm, SERVICE, SERVICE_ALL_ACCESS);
+    if (s && stop_service(s)) goto done;
+    if (install) {
+        CreateDirectoryW(dir, NULL);
+        if (_wcsicmp(self, exe) && !CopyFileW(self, exe, FALSE)) goto done;
+        if (!s) s = CreateServiceW(scm, SERVICE, L"Ext4Mount (Linux partitions)", SERVICE_ALL_ACCESS,
+                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                   command, NULL, NULL, NULL, NULL, NULL);
+        /* an existing service keeps its old command line unless we update it */
+        if (s && ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, command,
+                                      NULL, NULL, NULL, NULL, NULL, NULL)
+            && StartServiceW(s, 0, NULL)) rc = 0;
+    } else if (s && DeleteService(s)) {
+        if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        rc = 0;
+    }
+done:
+    if (s) CloseServiceHandle(s);
+    CloseServiceHandle(scm);
+    return rc;
+}
+
+#include "format.inc"
+
+static int run(int argc, wchar_t **argv)
+{
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) { allow_write = 0; argc--; }
+    if (argc == 3 && !wcscmp(argv[1], L"service")) {
+        SERVICE_TABLE_ENTRYW table[] = { { (PWSTR)SERVICE, service_main }, { NULL, NULL } };
+        service_reader = argv[2];
+        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
+    if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"install")) {
+        /* the user is captured before elevation, which may switch to another account */
+        wchar_t sid[200];
+        const wchar_t *who = sid;
+        if (argc == 3 && !wcscmp(argv[2], L"--all-users")) who = L"*";
+        else if (argc == 3) who = argv[2];
+        else if (my_sid(sid, 200)) return 1;
+        if (!valid_reader(who)) return 1;
+        return setup(1, who);
+    }
+    if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
+    if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
+    if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
+    if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
+    if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
+        /* test mode: a disk image holding one file system, with the user's own rights */
+        source s = {0};
+        wchar_t sid[200];
+        LARGE_INTEGER size;
+        s.sector = 512;
+        s.h = CreateFileW(argv[2], allow_write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ,
+                          NULL, OPEN_EXISTING, 0, NULL);
+        if (s.h == INVALID_HANDLE_VALUE || !GetFileSizeEx(s.h, &size)) return 1;
+        s.len = (uint64_t)size.QuadPart;
+        if (!s.len || my_sid(sid, 200) || prepare(sid) || mount(&s, -1, argv[3], allow_write)) return 1;
+        wprintf(L"Mounted. Press Enter to unmount.\n");
+        getwchar();
+        unmount(&mounts[0]);
+        return 0;
+    }
+    wprintf(L"ext4mount 0.3 - ext2/3/4 drive letters\n"
+            L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
+            L"https://github.com/winfsp/winfsp\n\n"
+            L"  ext4mount install [--all-users] [--read-only]\n  ext4mount uninstall\n"
+            L"  ext4mount list                               (administrator)\n"
+            L"  ext4mount format <disk> <partition> <ext2|ext3|ext4> [label]   (administrator)\n"
+            L"  ext4mount create-image <file> <megabytes>\n"
+            L"  ext4mount mount <image> <X:> [--read-only]\n");
+    return 1;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    int pause = argc > 1 && !wcscmp(argv[argc - 1], L"--pause"), rc;
+    if (pause) argc--;
+    rc = run(argc, argv);
+    if (pause) { wprintf(L"\nPress Enter to close."); getwchar(); }
+    return rc;
+}
