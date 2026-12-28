@@ -199,10 +199,15 @@ pipe. The service verifies the connected process identity and restricted
 token before accepting requests.
 
 The broker obtains partition offsets and lengths from the Windows disk-layout
-API, not by parsing filesystem metadata. Automatic mounting is limited to
-Linux-type partitions (MBR type `0x83` or the GPT Linux Data type). Every
-brokered read and write is checked against that one partition; the sector
-rounding needed for raw disk transfers is also kept inside its boundaries.
+API, not by parsing filesystem structures. It reads only the fixed ext magic
+and UUID fields to verify the worker's initial response and detect media
+replacement; it does not follow filesystem pointers or interpret variable
+metadata. Automatic mounting is limited to Linux-type partitions (MBR type
+`0x83` or the GPT Linux Data type). Partition ranges are checked against the
+physical device length, overlapping entries are rejected (apart from the MBR
+extended-partition container), and every brokered read and write is checked
+against the assigned partition. Sector rounding for raw disk transfers is
+also kept inside both the partition and device boundaries.
 The broker independently enforces whether writes are allowed, including
 read-only installations and read-only fallbacks.
 
