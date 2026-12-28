@@ -17,6 +17,7 @@
 #define EW_MAX_FRAME (2u * 1024u * 1024u)
 #define EW_MAX_IO (1024u * 1024u)
 #define EW_IO_CHUNK (256u * 1024u)
+#define EW_IPC_TIMEOUT_MS 120000u
 
 enum { EW_CMD = 1, EW_RESULT, EW_IO_READ, EW_IO_WRITE, EW_IO_FLUSH, EW_IO_RESULT };
 enum {
@@ -48,26 +49,50 @@ typedef struct { HANDLE pipe; } ew_channel;
 
 __declspec(dllimport) unsigned char __stdcall SystemFunction036(void *, unsigned long);
 
-static int ew_write_all(HANDLE h, const void *buf, DWORD len)
+/* Bounded overlapped pipe transfers ensure a crashed or wedged parser worker
+ * cannot leave SYSTEM service threads blocked forever in synchronous ReadFile. */
+static int ew_transfer_all(HANDLE h, void *buf, DWORD len, int writing)
 {
-    const BYTE *p = (const BYTE *)buf;
+    BYTE *p = (BYTE *)buf;
     while (len) {
-        DWORD n = 0;
-        if (!WriteFile(h, p, len, &n, NULL) || !n) return -1;
+        OVERLAPPED ov;
+        HANDLE event;
+        DWORD n = 0, error;
+        BOOL ok;
+        event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!event) return -1;
+        memset(&ov, 0, sizeof ov);
+        ov.hEvent = event;
+        ok = writing ? WriteFile(h, p, len, &n, &ov) : ReadFile(h, p, len, &n, &ov);
+        if (!ok) {
+            error = GetLastError();
+            if (error != ERROR_IO_PENDING) { CloseHandle(event); return -1; }
+            if (WaitForSingleObject(event, EW_IPC_TIMEOUT_MS) != WAIT_OBJECT_0) {
+                CancelIoEx(h, &ov);
+                GetOverlappedResult(h, &ov, &n, TRUE);
+                CloseHandle(event);
+                return -1;
+            }
+            if (!GetOverlappedResult(h, &ov, &n, FALSE)) {
+                CloseHandle(event);
+                return -1;
+            }
+        }
+        CloseHandle(event);
+        if (!n) return -1;
         p += n; len -= n;
     }
     return 0;
 }
 
+static int ew_write_all(HANDLE h, const void *buf, DWORD len)
+{
+    return ew_transfer_all(h, (void *)buf, len, 1);
+}
+
 static int ew_read_all(HANDLE h, void *buf, DWORD len)
 {
-    BYTE *p = (BYTE *)buf;
-    while (len) {
-        DWORD n = 0;
-        if (!ReadFile(h, p, len, &n, NULL) || !n) return -1;
-        p += n; len -= n;
-    }
-    return 0;
+    return ew_transfer_all(h, buf, len, 0);
 }
 
 static int ew_write_frame(HANDLE h, DWORD type, const void *body, DWORD size)
@@ -156,6 +181,13 @@ static int ew_rpc(efs_remote *r, DWORD op, const void *input, DWORD input_size,
 done:
     free(body);
     free(cmd);
+    if (rc && r->process) {
+        /* A malformed or unresponsive worker is treated as compromised and
+         * killed. Subsequent filesystem callbacks fail closed. */
+        r->connected = 0;
+        if (r->job) TerminateJobObject(r->job, ERROR_PROCESS_ABORTED);
+        else TerminateProcess(r->process, ERROR_PROCESS_ABORTED);
+    }
     LeaveCriticalSection(&r->lock);
     return rc;
 }
@@ -272,7 +304,8 @@ int efs_worker_main(const wchar_t *pipe_name)
     if (!pipe_name || !ew_is_local_service_restricted()) return 1;
 
     for (attempt = 0; attempt < 200; attempt++) {
-        pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, NULL);
         if (pipe != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_PIPE_BUSY && GetLastError() != ERROR_FILE_NOT_FOUND) return 1;
         WaitNamedPipeW(pipe_name, 50);
@@ -571,9 +604,9 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;;GA;;;SY)(A;;GA;;;LS)", SDDL_REVISION_1, &sd, NULL)) goto fail;
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
-    r->pipe = CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, EW_MAX_FRAME, EW_MAX_FRAME, 0, &sa);
+    r->pipe = CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 65536, 65536, 0, &sa);
     if (r->pipe == INVALID_HANDLE_VALUE) { r->pipe = NULL; goto fail; }
 
     if (!LogonUserW(L"LocalService", L"NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE,
@@ -608,12 +641,29 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (ResumeThread(worker_thread) == (DWORD)-1) goto fail;
     CloseHandle(worker_thread); worker_thread = NULL;
 
-    for (DWORD i = 0; i < 200; i++) {
-        if (ConnectNamedPipe(r->pipe, NULL)) { connected = 1; break; }
-        if (GetLastError() == ERROR_PIPE_CONNECTED) { connected = 1; break; }
-        if (GetLastError() != ERROR_PIPE_LISTENING && GetLastError() != ERROR_NO_DATA) break;
-        if (WaitForSingleObject(r->process, 0) == WAIT_OBJECT_0) break;
-        Sleep(50);
+    {
+        OVERLAPPED ov;
+        HANDLE waits[2];
+        DWORD wait_result, ignored = 0, error;
+        HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!event) goto fail;
+        memset(&ov, 0, sizeof ov); ov.hEvent = event;
+        if (ConnectNamedPipe(r->pipe, &ov)) connected = 1;
+        else {
+            error = GetLastError();
+            if (error == ERROR_PIPE_CONNECTED) connected = 1;
+            else if (error == ERROR_IO_PENDING) {
+                waits[0] = event; waits[1] = r->process;
+                wait_result = WaitForMultipleObjects(2, waits, FALSE, 15000);
+                if (wait_result == WAIT_OBJECT_0
+                    && GetOverlappedResult(r->pipe, &ov, &ignored, FALSE)) connected = 1;
+                else {
+                    CancelIoEx(r->pipe, &ov);
+                    GetOverlappedResult(r->pipe, &ov, &ignored, TRUE);
+                }
+            }
+        }
+        CloseHandle(event);
     }
     if (!connected || !ew_pipe_client_is_worker(r->pipe, pi.dwProcessId, local_sid)) goto fail;
     mode = PIPE_READMODE_BYTE | PIPE_WAIT;
@@ -630,7 +680,7 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 fail:
     if (worker_thread) CloseHandle(worker_thread);
     if (r->job) TerminateJobObject(r->job, ERROR_PROCESS_ABORTED);
-    else if (r->process) TerminateProcess(r->process, ERROR_PROCESS_ABORTED);
+    if (r->process) TerminateProcess(r->process, ERROR_PROCESS_ABORTED);
     if (r->pipe) { DisconnectNamedPipe(r->pipe); CloseHandle(r->pipe); }
     if (r->process) { WaitForSingleObject(r->process, 5000); CloseHandle(r->process); }
     if (r->job) CloseHandle(r->job);
@@ -657,7 +707,7 @@ int efs_remote_open(efs_remote *r, int want_write, efs_worker_meta *meta)
         if (n != sizeof *meta) rc = -1;
         else memcpy(meta, p, sizeof *meta);
     }
-    if (rc >= 0 || p) EW_FREE_RESULT(p);
+    if (p) EW_FREE_RESULT(p);
     return rc;
 }
 int efs_remote_sync(efs_remote *r)
