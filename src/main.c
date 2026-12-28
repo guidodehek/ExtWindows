@@ -1116,7 +1116,7 @@ static int run(int argc, wchar_t **argv)
         return (int)(INT_PTR)ShellExecuteW(NULL, L"open", EXTWINDOWS_RELEASES, NULL, NULL, SW_SHOWNORMAL) <= 32;
     }
     if (argc == 2 && !wcscmp(argv[1], L"list")) return list_or_format(argc, argv);
-    if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
+    if (argc >= 2 && argc <= 7 && !wcscmp(argv[1], L"format")) return list_or_format(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"create-image")) return create_image(argv[2], wcstoull(argv[3], NULL, 10));
     if (argc == 4 && !wcscmp(argv[1], L"mount") && wcslen(argv[3]) == 2) {
         /* test mode: a disk image holding one file system, with the user's own rights */
