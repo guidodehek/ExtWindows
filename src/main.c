@@ -928,7 +928,8 @@ static int explorer_menu(int install, const wchar_t *exe)
     path[511] = 0;
     r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL);
     if (r != ERROR_SUCCESS) return 1;
-    r = RegSetValueExW(key, L"MUIVerb", 0, REG_SZ, (const BYTE *)L"Version", sizeof(L"Version"));
+    /* A CommandStore static verb needs a display string on the verb key. */
+    r = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)L"Version", sizeof(L"Version"));
     RegCloseKey(key);
     if (r != ERROR_SUCCESS) return 1;
 
