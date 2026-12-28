@@ -834,20 +834,19 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 if (error != ERROR_PIPE_LISTENING || WaitForSingleObject(stop_event, 50) != WAIT_TIMEOUT) break;
             }
             if (connected) {
-                typedef struct { DWORD result; int disk; uint64_t base; } pipe_reply;
+                typedef struct { DWORD result; } pipe_reply;
                 wchar_t request[4] = {0};
-                pipe_reply reply = {1, -1, 0};
+                pipe_reply reply = {1};
                 DWORD got = 0, sent = 0;
                 while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
-                if (got == sizeof request && request[1] == L':' && request[2] >= L'A' && request[2] <= L'Z'
-                    && request[3] == 0 && (request[0] == L'U' || request[0] == L'F')) {
+                if (got == sizeof request && request[0] == L'U' && request[1] == L':'
+                    && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
                     int i;
                     EnterCriticalSection(&mounts_guard);
                     for (i = 0; i < MAX_MOUNTS; i++)
                         if (mounts[i].used && mounts[i].letter[0] == request[2]) {
-                            if (request[0] == L'U') reply.result = unmount(&mounts[i], 0) ? 2 : 0;
-                            else { reply.disk = mounts[i].disk; reply.base = mounts[i].base; reply.result = 0; }
+                            reply.result = unmount(&mounts[i], 0) ? 2 : 0;
                             break;
                         }
                     LeaveCriticalSection(&mounts_guard);
@@ -862,7 +861,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     return 0;
 }
 
-typedef struct { DWORD result; int disk; uint64_t base; } pipe_reply;
+typedef struct { DWORD result; } pipe_reply;
 
 static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
 {
@@ -880,26 +879,9 @@ static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
     return 0;
 }
 
-static int request_format_target(const wchar_t *drive, int *disk, uint64_t *base)
-{
-    pipe_reply reply = {1, -1, 0};
-    if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
-        || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
-    if (pipe_request(L'F', drive[0], &reply)) {
-        wprintf(L"Cannot contact the ExtWindows service; formatting was cancelled.\n");
-        return 1;
-    }
-    if (reply.result || reply.disk < 0 || reply.disk > 31 || !reply.base) {
-        wprintf(L"No unambiguous ExtWindows mount was found for %ls; formatting was cancelled.\n", drive);
-        return 1;
-    }
-    *disk = reply.disk; *base = reply.base;
-    return 0;
-}
-
 static int request_unmount(const wchar_t *drive)
 {
-    pipe_reply reply = {1, -1, 0};
+    pipe_reply reply = {1};
     if (!drive || (wcslen(drive) != 2 && !(wcslen(drive) == 3 && (drive[2] == L'\\' || drive[2] == L'/')))
         || drive[1] != L':' || drive[0] < L'A' || drive[0] > L'Z') return 1;
     if (pipe_request(L'U', drive[0], &reply)) {
@@ -955,7 +937,7 @@ static int explorer_menu(int install, const wchar_t *exe)
     const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount" };
     const wchar_t *arguments[] = {
         L"version --pause",
-        L"format-drive \"%1\" --pause",
+        L"format --pause",
         L"unmount \"%1\" --pause"
     };
     HKEY key;
@@ -1266,7 +1248,6 @@ static int run(int argc, wchar_t **argv)
     }
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return setup(0, L"*");
     if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2]);
-    if (argc == 3 && !wcscmp(argv[1], L"format-drive")) return format_drive(argv[2]);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
         wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
