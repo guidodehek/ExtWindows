@@ -38,4 +38,4 @@ mkdir "$W/corpus2"
 # start with one unpatched copy of every seed
 for n in 0 1 2 3 4 5; do printf "\\00$n" > "$W/corpus2/s$n"; done
 FUZZ_SEEDS="$W/seeds" ASAN_OPTIONS=detect_leaks=0 "$W/fuzz-efs" -max_len=4096 -timeout=30 -rss_limit_mb=4096 \
-  -max_total_time="$FUZZ_SECONDS" -artifact_prefix="$PWD/fuzz-" "$W/corpus2"
+  -max_total_time="$FUZZ_SECONDS" -artifact_prefix="$PWD/fuzz-" -fork="${FUZZ_JOBS:-$(nproc)}" "$W/corpus2"

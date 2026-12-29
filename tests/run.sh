@@ -60,4 +60,18 @@ for t in ext4 ext3 ext2; do
   for w in d/f:0666 d/sub:0777; do debugfs -R "stat ${w%:*}" $W/k 2>/dev/null | grep -q "Mode: *${w#*:}" || ok=0; done
   if [ $ok = 1 ] && clean $W/k; then echo "PASS new file modes, $t"; else echo "FAIL new file modes, $t"; fail=1; fi
 done
+# impossible geometry is refused before libext2fs copies bitmaps past its buffers
+for bad in "first_data_block 94" "first_data_block 1"; do
+  rm -f $W/k; truncate -s 100M $W/k; mke2fs -q -F -t ext4 $W/k
+  debugfs -w -R "set_super_value $bad" $W/k >/dev/null 2>&1
+  r=$($W/t read $W/k 2>&1); rc=$?
+  if [ $rc = 1 ] && echo "$r" | grep -q "open failed"; then echo "PASS refused, $bad"
+  else echo "FAIL $bad rc=$rc"; echo "$r" | head -8; fail=1; fi
+done
+# a file stored in its inode that claims to be longer than that must not be read
+rm -rf $W/il; mkdir $W/il; echo small > $W/il/f
+rm -f $W/k; truncate -s 100M $W/k; mke2fs -q -F -t ext4 -I 256 -O inline_data -d $W/il $W/k
+debugfs -w -R 'set_inode_field f size 30000' $W/k >/dev/null 2>&1
+r=$($W/l $W/k inline 2>&1); rc=$?
+if [ $rc = 0 ]; then echo "PASS inline file with a false length"; else echo "FAIL inline length rc=$rc"; echo "$r" | head -12; fail=1; fi
 rm -rf $W; exit $fail

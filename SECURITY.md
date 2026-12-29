@@ -17,6 +17,9 @@ Only the latest version is supported.
 
 ## Known limits
 
+- libext2fs is not written to withstand hostile disks. Fuzzing has found places where
+  it reads or writes past a buffer; the known ones are guarded against in `efs.c`.
+  Expect more, and do not plug in disks you have no reason to trust.
 - The restricted process can read what every Windows user can read. It is not an
   AppContainer.
 - A damaged disk can delay the service for up to five minutes per operation.

@@ -146,6 +146,18 @@ static int ours(const struct ext2_super_block *sb)
     return !memcmp(sb->s_last_mounted, m, sizeof sb->s_last_mounted);
 }
 
+/* libext2fs accepts geometry that no tool creates and then copies the bitmaps past the end
+   of its buffers (found by fuzzing: a wrong first data block). Refuse such volumes before
+   any bitmap is read; these are the rules e2fsck enforces. */
+static int sane_geometry(ext2_filsys fs)
+{
+    const struct ext2_super_block *sb = fs->super;
+    uint32_t bits = fs->blocksize * 8, first = fs->blocksize == 1024 && !(sb->s_feature_ro_compat & 0x200) ? 1 : 0;
+    return sb->s_first_data_block == first
+        && sb->s_clusters_per_group && !(sb->s_clusters_per_group % 8) && sb->s_clusters_per_group <= bits
+        && sb->s_inodes_per_group && !(sb->s_inodes_per_group % 8) && sb->s_inodes_per_group <= bits;
+}
+
 int efs_open(efs *v, efs_dev *dev, int want_write)
 {
     errcode_t r;
@@ -156,6 +168,11 @@ int efs_open(efs *v, efs_dev *dev, int want_write)
     opening = NULL;
     if (r && want_write) { v->why_ro = "uses features that cannot be written"; return efs_open(v, dev, 0); }
     if (r) return EFS_IO;
+    if (!sane_geometry(v->fs)) {
+        ext2fs_free(v->fs);
+        v->fs = NULL;
+        return EFS_IO;
+    }
     if (!want_write) return EFS_OK;
     return start_writing(v);
 }
@@ -188,6 +205,8 @@ static int start_writing(efs *v)
             ext2fs_free(v->fs); v->fs = NULL;
             opening = v->dev;
             if (ext2fs_open("volume", EXT2_FLAG_64BITS | EXT2_FLAG_RW, 0, 0, &efs_io_manager, &v->fs)) v->fs = NULL;
+            /* the replay may have replaced the superblock */
+            if (v->fs && !sane_geometry(v->fs)) { ext2fs_free(v->fs); v->fs = NULL; }
             opening = NULL;
             if (!v->fs) return EFS_IO;
             v->replayed = 1;
@@ -630,6 +649,12 @@ int efs_read(efs *v, uint32_t ino, uint64_t off, void *buf, uint32_t len, uint32
     if (in.i_flags & 0x800) return EFS_DENIED;
     if (off >= EXT2_I_SIZE(&in)) return EFS_OK;
     if (len > EXT2_I_SIZE(&in) - off) len = (uint32_t)(EXT2_I_SIZE(&in) - off);
+    /* libext2fs reads past its buffer if a file stored in the inode claims to be longer
+       than what is stored there */
+    if (in.i_flags & EXT4_INLINE_DATA_FL) {
+        size_t stored = 0;
+        if (ext2fs_inline_data_size(v->fs, ino, &stored) || EXT2_I_SIZE(&in) > stored) return EFS_IO;
+    }
     if (ext2fs_file_open(v->fs, ino, 0, &f)) return EFS_IO;
     if (ext2fs_file_llseek(f, off, EXT2_SEEK_SET, &pos)) goto fail;
     while (len) {
