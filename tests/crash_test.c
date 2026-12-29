@@ -34,9 +34,16 @@ static int wr(efs_dev *d, uint64_t o, const void *b, uint32_t n)
     if (o + n > dsize) return 1;
     if (nq == cq) { cq = cq ? cq * 2 : 1024; q = realloc(q, cq * sizeof *q); }
     q[nq].off = o; q[nq].len = n; q[nq].d = malloc(n); memcpy(q[nq].d, b, n); nq++;
-    if (++writes == crash_at) {         /* power cut: any part of the cache may have landed */
+    if (++writes == crash_at) {         /* power cut: any sectors of the cache may have landed */
         size_t i; int keep = rand() % 5;
-        for (i = 0; i < nq; i++) if (keep == 4 || rand() % 4 < keep) apply(i);
+        for (i = 0; i < nq; i++) {      /* large writes can be torn between 4 KiB physical sectors */
+            uint32_t at, n;
+            for (at = 0; at < q[i].len; at += n) {
+                n = 4096 - (uint32_t)((q[i].off + at) % 4096);
+                if (n > q[i].len - at) n = q[i].len - at;
+                if ((keep == 4 || rand() % 4 < keep) && pwrite(fd, q[i].d + at, n, q[i].off + at) != (ssize_t)n) exit(9);
+            }
+        }
         nq = 0; dead = 1;
     }
     return 0;
