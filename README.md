@@ -42,11 +42,11 @@ ExtWindows.exe install [--current-user | --all-users] [--read-only]
 ExtWindows.exe uninstall
 ```
 
-By default only the installing account can access mounted drives. `--all-users`
-lets every interactive user access them. With `--read-only` nothing is ever
-written, whatever the settings below say. If you elevate with a different
-administrator account, the drives belong to that account; pass the intended
-user's SID as the argument instead.
+By default every user who is signed in can read and write the mounted drives.
+`--current-user` limits them to the installing account. If you elevate with a
+different administrator account, that means the administrator's account; pass the
+intended user's SID as the argument instead. With `--read-only` nothing is ever
+written, whatever the settings below say.
 
 ### Writing
 

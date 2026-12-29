@@ -1803,12 +1803,13 @@ static int run(int argc, wchar_t **argv)
     if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"install")) {
         /* the user is captured before elevation, which may switch to another account */
         wchar_t sid[200];
-        const wchar_t *who = sid; /* the installing account is the default */
-        if (argc == 3 && !wcscmp(argv[2], L"--all-users")) {
-            who = L"*";
-        } else if (argc == 3 && wcscmp(argv[2], L"--current-user")) {
+        const wchar_t *who = L"*"; /* every interactive user is the default */
+        if (argc == 3 && !wcscmp(argv[2], L"--current-user")) {
+            if (my_sid(sid, 200)) return 1;
+            who = sid;
+        } else if (argc == 3 && wcscmp(argv[2], L"--all-users")) {
             who = argv[2]; /* also accept an explicit reader SID */
-        } else if (my_sid(sid, 200)) return 1;
+        }
         if (!valid_reader(who)) return 1;
         return setup(1, who);
     }
