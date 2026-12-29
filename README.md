@@ -38,13 +38,32 @@ interactive formatter with administrator privileges. The **Version** and
 The installer supports these commands:
 
 ```console
-ExtWindows.exe install [--current-user] [--read-only]
+ExtWindows.exe install [--current-user | --all-users] [--read-only]
 ExtWindows.exe uninstall
 ```
 
-By default, all interactive users can access mounted drives. Use `--current-user`
-to restrict the mounted-drive ACL to the installing account. The `--all-users`
-option is also accepted explicitly.
+By default only the installing account can access mounted drives. `--all-users`
+lets every interactive user access them. With `--read-only` nothing is ever
+written, whatever the settings below say. If you elevate with a different
+administrator account, the drives belong to that account; pass the intended
+user's SID as the argument instead.
+
+### Writing
+
+Partitions are mounted **read-only** until an administrator allows writing:
+
+```console
+ExtWindows.exe allow-write L:
+ExtWindows.exe deny-write L:
+```
+
+The drive menu has the same commands (**Allow writing**, **Make read-only**). The
+choice is stored per file system (by UUID) and the drive is mounted again. A
+partition formatted with ExtWindows is writable straight away.
+
+Linux permissions are not enforced for Windows users. Allowing writes on a Linux
+system partition lets them change any file in that installation, including
+passwords and programs that run as root.
 
 There is no manual image-mount command. Linux partitions are mounted automatically
 by the service when detected. To disconnect an ExtWindows drive, use **Unmount**
@@ -189,8 +208,10 @@ Linux after ensuring the filesystem is unmounted.
   unplugging a disk or changing its partitions.
 - Files and directories reached through a Linux symbolic link are read-only.
   Deleting a symbolic link removes the link itself, not its target.
-- New files and directories are created with Linux mode `0777`. Formatting
-  also sets the root directory and `lost+found` to `0777`.
+- New files and directories take the permissions of the folder they are in (files
+  without execute bits; sticky folders such as `/tmp` give `0755`/`0644`).
+  Formatting sets the root directory and `lost+found` to `0777`, so everything on
+  a freshly formatted volume is open to every Linux user.
 - Linux mode bits are stored on disk, but Windows access is governed by the
   WinFsp security descriptor. POSIX mode `0777` does not bypass Windows
   account permissions.

@@ -160,6 +160,14 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
         wprintf(L"Formatting...\n");
         rc = efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
         wprintf(rc ? L"Format failed.\n" : L"Formatted.\n");
+        if (!rc) {
+            uint8_t uuid[16];
+            wchar_t name[33];
+            if (!broker_read_uuid(&s, uuid)) {
+                uuid_name(uuid, name);
+                if (set_writing(name, 1)) wprintf(L"It will mount read-only; use allow-write to change that.\n");
+            }
+        }
     }
     while (nlocks) CloseHandle(locks[--nlocks]);
     if (was_running) service_control(1);

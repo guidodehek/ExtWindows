@@ -29,6 +29,10 @@
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
 #define MAX_MOUNTS 24
+/* what a permitted user needs on the control pipe: read and write, but not the right
+   to create further instances of it (which GENERIC_WRITE would include) */
+#define PIPE_CLIENT_ACCESS ((FILE_GENERIC_READ | FILE_GENERIC_WRITE) & ~FILE_CREATE_PIPE_INSTANCE)
+#define PIPE_REQUEST_TIMEOUT_MS 2000
 #define MAX_PARTS 64
 
 /* ---- WinFsp, loaded from its install directory (never from the search path) ---- */
@@ -51,6 +55,42 @@ static int load_winfsp(void)
 #define LOAD(n) if (!(p_##n = (__typeof__(n) *)(void *)GetProcAddress(m, #n))) return -1;
     API_LIST(LOAD)
     return 0;
+}
+
+static void logline(const wchar_t *fmt, ...);
+
+/* Partitions an administrator allowed writing to, by file system UUID. Only
+   administrators can change HKLM, so a standard user cannot add one. */
+#define WRITABLE_KEY L"SOFTWARE\\ExtWindows\\Writable"
+
+static void uuid_name(const uint8_t uuid[16], wchar_t out[33])
+{
+    int i;
+    for (i = 0; i < 16; i++) _snwprintf(out + 2 * i, 3, L"%02x", uuid[i]);
+    out[32] = 0;
+}
+
+static int writing_allowed(const uint8_t uuid[16])
+{
+    wchar_t name[33];
+    DWORD value = 0, size = sizeof value;
+    uuid_name(uuid, name);
+    return !RegGetValueW(HKEY_LOCAL_MACHINE, WRITABLE_KEY, name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                         NULL, &value, &size) && value == 1;
+}
+
+/* needs elevation */
+static int set_writing(const wchar_t *name, int allowed)
+{
+    HKEY key;
+    DWORD one = 1;
+    LONG r;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, WRITABLE_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                        NULL, &key, NULL)) return -1;
+    r = allowed ? RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&one, sizeof one)
+                : RegDeleteValueW(key, name);
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS || (!allowed && r == ERROR_FILE_NOT_FOUND) ? 0 : -1;
 }
 
 static void logline(const wchar_t *fmt, ...)
@@ -749,6 +789,11 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     memset(m, 0, sizeof *m);
     m->src = *src; m->src.write_allowed = 0; m->disk = disk; m->base = src->base;
     if (disk >= 0) hide_raw_drive(m);
+    if (write && disk >= 0 && (broker_read_uuid(&m->src, broker_uuid) || !writing_allowed(broker_uuid))) {
+        write = 0;
+        logline(L"disk %d: mounting read-only; an administrator can allow writing with "
+                L"\"ExtWindows allow-write <X:>\"", disk);
+    }
     if (write && disk >= 0) {
         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
         if (m->nlocks < 0) {
@@ -1074,9 +1119,12 @@ static int pipe_caller_authorized(HANDLE pipe, int force)
     BOOL member = FALSE, impersonated = FALSE;
     int allowed = 0;
 
+    /* The client connects at identification level: take its token, then stop impersonating. */
     impersonated = ImpersonateNamedPipeClient(pipe);
     if (!impersonated || !OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
         goto done;
+    RevertToSelf();
+    impersonated = FALSE;
 
     if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, check_sid, &sidlen))
         goto done;
@@ -1146,20 +1194,29 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
     wchar_t sddl[512];
+    int complained = 0;
     (void)unused;
     /* Match the configured mounted-drive readers for normal unmount. Force is
        separately checked against the caller's impersonated administrator token. */
     if (service_reader && !wcscmp(service_reader, L"*"))
-        wcscpy(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+        wcscpy(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)");
     else
-        _snwprintf(sddl, 511, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%ls)", service_reader);
+        _snwprintf(sddl, 511, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;%ls)", service_reader);
     sddl[511] = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) return 1;
     sa.nLength = sizeof sa; sa.lpSecurityDescriptor = sd; sa.bInheritHandle = FALSE;
     while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
-        HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT, 1, sizeof(pipe_reply), 16, 250, &sa);
-        if (pipe == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
+        /* FIRST_PIPE_INSTANCE fails if another process already owns the name */
+        HANDLE pipe = CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, sizeof(pipe_reply), 16, 250, &sa);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (!complained) logline(L"cannot create the control pipe (error %lu)", GetLastError());
+            complained = 1;
+            Sleep(500);
+            continue;
+        }
+        complained = 0;
         {
             BOOL connected = FALSE;
             for (;;) {
@@ -1173,17 +1230,26 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                 wchar_t request[4] = {0};
                 pipe_reply reply = {1};
                 DWORD got = 0, sent = 0;
+                /* a client that sends nothing is dropped, so it cannot block the others */
+                ULONGLONG deadline = GetTickCount64() + PIPE_REQUEST_TIMEOUT_MS;
                 while (!ReadFile(pipe, request, sizeof request, &got, NULL) && GetLastError() == ERROR_NO_DATA
+                       && GetTickCount64() < deadline
                        && WaitForSingleObject(stop_event, 50) == WAIT_TIMEOUT) { got = 0; }
-                if (got == sizeof request && (request[0] == L'U' || request[0] == L'F') && request[1] == L':'
+                if (got == sizeof request && request[0] && wcschr(L"UFIM", request[0]) && request[1] == L':'
                     && request[2] >= L'A' && request[2] <= L'Z' && request[3] == 0) {
                     int i;
-                    int authorized = pipe_caller_authorized(pipe, request[0] == L'F');
+                    int authorized = pipe_caller_authorized(pipe, request[0] == L'F' || request[0] == L'M');
                     if (authorized) {
                     EnterCriticalSection(&mounts_guard);
                     for (i = 0; i < MAX_MOUNTS; i++)
                         if (mounts[i].used && mounts[i].letter[0] == request[2]) {
+                            if (request[0] == L'I') {
+                                uuid_name(mounts[i].uuid, reply.paths);
+                                reply.result = 0;
+                                break;
+                            }
                             reply.result = unmount(&mounts[i], request[0] == L'F') ? 2 : 0;
+                            if (request[0] == L'M' && !reply.result) SetEvent(rescan_event);
                             if (reply.result == 2) {
                                 handle *h;
                                 size_t used = 0;
@@ -1215,14 +1281,34 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
     return 0;
 }
 
+/* is the other end of the pipe really the ExtWindows service? */
+static int pipe_server_is_service(HANDLE pipe)
+{
+    SC_HANDLE scm, s;
+    SERVICE_STATUS_PROCESS sp;
+    DWORD need;
+    ULONG pid = 0;
+    int ok = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !(scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT))) return 0;
+    if ((s = OpenServiceW(scm, SERVICE, SERVICE_QUERY_STATUS))) {
+        ok = QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwProcessId == pid;
+        CloseServiceHandle(s);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
 static int pipe_request(wchar_t operation, wchar_t letter, pipe_reply *reply)
 {
     HANDLE pipe;
     DWORD wrote = 0, got = 0;
     wchar_t request[4] = { operation, L':', letter, 0 };
     if (!WaitNamedPipeW(PIPE_NAME, 5000)) return 1;
-    pipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    /* the server may only identify us, never act as us */
+    pipe = CreateFileW(PIPE_NAME, PIPE_CLIENT_ACCESS, 0, NULL, OPEN_EXISTING,
+                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
     if (pipe == INVALID_HANDLE_VALUE) return 1;
+    if (!pipe_server_is_service(pipe)) { CloseHandle(pipe); SetLastError(ERROR_ACCESS_DENIED); return 1; }
     if (!WriteFile(pipe, request, sizeof request, &wrote, NULL) || wrote != sizeof request
         || !ReadFile(pipe, reply, sizeof *reply, &got, NULL) || got != sizeof *reply) {
         CloseHandle(pipe); return 1;
@@ -1290,17 +1376,21 @@ static int explorer_menu(int install, const wchar_t *exe)
     static const wchar_t *verbs[] = {
         L"ExtWindows.Version",
         L"ExtWindows.Format",
-        L"ExtWindows.Unmount"
+        L"ExtWindows.Unmount",
+        L"ExtWindows.AllowWrite",
+        L"ExtWindows.ReadOnly"
     };
     const wchar_t *parent = L"Software\\Classes\\Drive\\shell\\ExtWindows";
     const wchar_t *store = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
     const wchar_t *subcommands =
-        L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount";
-    const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount" };
+        L"ExtWindows.Version;ExtWindows.Format;ExtWindows.Unmount;ExtWindows.AllowWrite;ExtWindows.ReadOnly";
+    const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount", L"Allow writing", L"Make read-only" };
     const wchar_t *arguments[] = {
         L"version --pause",
         L"format --pause",
-        L"unmount \"%1\" --pause"
+        L"unmount %1 --pause",
+        L"allow-write %1 --pause",
+        L"deny-write %1 --pause"
     };
     HKEY key;
     LONG r;
@@ -1577,16 +1667,50 @@ done:
 
 #include "format.inc"
 
+/* allow-write / deny-write X: */
+static int change_writing(const wchar_t *drive, int allowed)
+{
+    pipe_reply reply = {1};
+    wchar_t letter, uuid[33];
+    size_t n = drive ? wcslen(drive) : 0;
+    if (n < 2 || n > 3 || drive[1] != L':' || (n == 3 && drive[2] != L'\\' && drive[2] != L'/')) return 1;
+    letter = (wchar_t)towupper(drive[0]);
+    if (letter < L'A' || letter > L'Z') return 1;
+    if (!elevated()) {
+        SHELLEXECUTEINFOW se = {0};
+        wchar_t self[MAX_PATH], params[64];
+        DWORD code = 1;
+        if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return 1;
+        _snwprintf(params, 63, L"%ls %lc: --pause", allowed ? L"allow-write" : L"deny-write", letter);
+        params[63] = 0;
+        se.cbSize = sizeof se; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas";
+        se.lpFile = self; se.lpParameters = params; se.nShow = SW_SHOW;
+        if (!ShellExecuteExW(&se) || !se.hProcess) return 1;
+        WaitForSingleObject(se.hProcess, INFINITE);
+        GetExitCodeProcess(se.hProcess, &code);
+        CloseHandle(se.hProcess);
+        return (int)code;
+    }
+    if (pipe_request(L'I', letter, &reply)) { wprintf(L"Cannot contact ExtWindows service.\n"); return 1; }
+    if (reply.result) { wprintf(L"No ExtWindows mount found for %lc:.\n", letter); return 1; }
+    wcsncpy(uuid, reply.paths, 32); uuid[32] = 0;
+    if (set_writing(uuid, allowed)) { wprintf(L"Could not save the setting.\n"); return 1; }
+    wprintf(allowed ? L"Writing is now allowed on this partition.\n" : L"This partition is now read-only.\n");
+    if (pipe_request(L'M', letter, &reply) || reply.result) {
+        wprintf(L"The drive is still in use, so the change applies the next time it is mounted.\n"
+                L"Close its files and run this command again to apply it now.\n");
+        return 1;
+    }
+    wprintf(L"The drive is being mounted again.\n");
+    return 0;
+}
+
 static int run(int argc, wchar_t **argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (argc == 3 && !wcscmp(argv[1], L"efs-worker"))
         return efs_worker_main(argv[2]);
     if (argc > 1 && !wcscmp(argv[argc - 1], L"--read-only")) {
-        if (argc > 1 && !wcscmp(argv[1], L"install")) {
-            wprintf(L"Install does not support --read-only. Use --all-users (default) or --current-user.\n");
-            return 1;
-        }
         allow_write = 0;
         argc--;
     }
@@ -1598,15 +1722,12 @@ static int run(int argc, wchar_t **argv)
     if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"install")) {
         /* the user is captured before elevation, which may switch to another account */
         wchar_t sid[200];
-        const wchar_t *who = L"*"; /* all interactive users is the default */
-        if (argc == 3 && !wcscmp(argv[2], L"--current-user")) {
-            if (my_sid(sid, 200)) return 1;
-            who = sid;
-        } else if (argc == 3 && !wcscmp(argv[2], L"--all-users")) {
+        const wchar_t *who = sid; /* the installing account is the default */
+        if (argc == 3 && !wcscmp(argv[2], L"--all-users")) {
             who = L"*";
-        } else if (argc == 3) {
+        } else if (argc == 3 && wcscmp(argv[2], L"--current-user")) {
             who = argv[2]; /* also accept an explicit reader SID */
-        }
+        } else if (my_sid(sid, 200)) return 1;
         if (!valid_reader(who)) return 1;
         return setup(1, who);
     }
@@ -1614,6 +1735,8 @@ static int run(int argc, wchar_t **argv)
     if (argc == 3 && !wcscmp(argv[1], L"unmount")) return request_unmount(argv[2], 0);
     if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[3], L"-f")) return request_unmount(argv[2], 1);
     if (argc == 4 && !wcscmp(argv[1], L"unmount") && !wcscmp(argv[2], L"-f")) return request_unmount(argv[3], 1);
+    if (argc == 3 && !wcscmp(argv[1], L"allow-write")) return change_writing(argv[2], 1);
+    if (argc == 3 && !wcscmp(argv[1], L"deny-write")) return change_writing(argv[2], 0);
     if (argc == 2 && !wcscmp(argv[1], L"version")) {
         wprintf(L"ExtWindows %hs\n", EXTWINDOWS_VERSION);
         return 0;
@@ -1627,10 +1750,11 @@ static int run(int argc, wchar_t **argv)
     wprintf(L"ExtWindows - ext2/3/4 drive tool.\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
-            L"  ExtWindows install [--all-users | --current-user]\n  ExtWindows uninstall\n"
+            L"  ExtWindows install [--current-user | --all-users] [--read-only]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
             L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
-            L"  ExtWindows unmount <X:>\n");
+            L"  ExtWindows unmount <X:>\n"
+            L"  ExtWindows allow-write <X:> | deny-write <X:>   (administrator)\n");
     return 1;
 }
 

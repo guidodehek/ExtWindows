@@ -1,3 +1,3 @@
 @echo off
-"%~dp0ExtWindows.exe" install --all-users
+"%~dp0ExtWindows.exe" install
 pause
