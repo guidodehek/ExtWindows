@@ -695,14 +695,9 @@ static int do_set_mtime(efs *v, uint32_t ino, int64_t mtime)
     return err(ext2fs_write_inode(v->fs, ino, &in));
 }
 
-/* New items get the permissions of the folder they are in, files without execute bits.
-   So a freshly formatted 0777 volume stays open to all, and nothing below a normal Linux
-   folder (0755) becomes world writable. Sticky folders such as /tmp do not pass on sharing. */
-static uint16_t new_mode(uint16_t parent, int isdir)
-{
-    uint16_t perm = (parent & 01000) ? 0755 : parent & 0777;
-    return (uint16_t)(isdir ? LINUX_S_IFDIR | perm | 0700 : LINUX_S_IFREG | (perm & 0666) | 0600);
-}
+/* Every Linux user can read and write what is created from Windows. */
+#define NEW_FILE_MODE (LINUX_S_IFREG | 0666)
+#define NEW_DIR_MODE  (LINUX_S_IFDIR | 0777)
 
 static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *out)
 {
@@ -721,7 +716,7 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
     if (ext2fs_read_inode(v->fs, n.parent, &parent)) return EFS_IO;
     if (parent.i_flags & (EXT2_IMMUTABLE_FL | 0x800)) return EFS_DENIED;
     changed(v);
-    if ((r = ext2fs_new_inode(v->fs, n.parent, new_mode(parent.i_mode, isdir), 0, &ino)))
+    if ((r = ext2fs_new_inode(v->fs, n.parent, isdir ? NEW_DIR_MODE : NEW_FILE_MODE, 0, &ino)))
         return err(r);
     if (isdir) {
         r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
@@ -729,13 +724,13 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
             r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
         if (r) return err(r);
         if (ext2fs_read_inode(v->fs, ino, &in)) return EFS_IO;
-        in.i_mode = new_mode(parent.i_mode, 1);
+        in.i_mode = NEW_DIR_MODE;
         if (ext2fs_write_inode(v->fs, ino, &in)) return EFS_IO;
     } else {
         if ((r = link_entry(v, n.parent, n.name, ino, EXT2_FT_REG_FILE))) return err(r);
         ext2fs_inode_alloc_stats2(v->fs, ino, 1, 0);
         memset(&in, 0, sizeof in);
-        in.i_mode = new_mode(parent.i_mode, 0);
+        in.i_mode = NEW_FILE_MODE;
         in.i_links_count = 1;
         if (ext2fs_has_feature_extents(v->fs->super)) {
             ext2_extent_handle_t h;

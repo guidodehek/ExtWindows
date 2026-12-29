@@ -208,10 +208,9 @@ Linux after ensuring the filesystem is unmounted.
   unplugging a disk or changing its partitions.
 - Files and directories reached through a Linux symbolic link are read-only.
   Deleting a symbolic link removes the link itself, not its target.
-- New files and directories take the permissions of the folder they are in (files
-  without execute bits; sticky folders such as `/tmp` give `0755`/`0644`).
-  Formatting sets the root directory and `lost+found` to `0777`, so everything on
-  a freshly formatted volume is open to every Linux user.
+- New files are created with Linux mode `0666` and new directories with `0777`, so
+  every Linux user can read and write them. Formatting also sets the root
+  directory and `lost+found` to `0777`. Existing files keep their permissions.
 - Linux mode bits are stored on disk, but Windows access is governed by the
   WinFsp security descriptor. POSIX mode `0777` does not bypass Windows
   account permissions.
