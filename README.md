@@ -217,6 +217,14 @@ Linux after ensuring the filesystem is unmounted.
 - LVM, Linux RAID and LUKS are not supported.
 - Log file: `C:\\Program Files\\ExtWindows\\ExtWindows.log`
 
+## How the service is protected
+
+The service runs as LocalSystem and does the disk I/O for one partition at a time.
+The file system is parsed by a second process with a restricted LocalService token,
+low integrity, a memory limit, no dynamic code and a time limit per operation. A
+Windows Firewall rule keeps the program off the network. The restricted process can
+still read files that every Windows user can read. See `SECURITY.md`.
+
 ## Uninstall
 
 Run `uninstall.cmd` as an administrator.
@@ -225,10 +233,10 @@ Run `uninstall.cmd` as an administrator.
 
 ExtWindows is licensed under **GPL-3.0-or-later**.
 
-- **Build** (mingw-w64): `E2SRC=<e2fsprogs 1.47.2> sh build.sh`
+- **Build** (mingw-w64): `E2SRC=<e2fsprogs 1.47.4> sh build.sh`
 - **Tests:** `E2=<native e2fsprogs build> sh test/run.sh` and
   `sh test/crash.sh`
-- Uses libext2fs from [e2fsprogs 1.47.2](https://github.com/tytso/e2fsprogs)
+- Uses libext2fs from [e2fsprogs 1.47.4](https://github.com/tytso/e2fsprogs)
   (LGPL-2).
 - Inspired by Ext4Windows by Mateuscruz19.
 - WinFsp – Windows File System Proxy, Copyright (C) Bill Zissimopoulos:

@@ -1,0 +1,63 @@
+#!/bin/sh
+# Needs gcc, e2fsprogs, and a native libext2fs build: E2=/path/to/build sh tests/run.sh
+cd "$(dirname "$0")/.." && W=$(mktemp -d) && fail=0
+E2=${E2:?set E2 to a native e2fsprogs 1.47 build directory}; SRC=${E2SRC:-$E2/../e2fsprogs}
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/rw_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/t || exit 1
+export ASAN_OPTIONS=detect_leaks=0
+clean() { e2fsck -fn $1 > $W/fsck 2>&1; }
+run() { # label image seed ops
+  rm -rf $W/m $W/m.out; mkdir $W/m
+  r=$(timeout 300 $W/t stress $2 $3 $4 $W/m 2>&1); rc=$?
+  if [ $rc = 0 ] && clean $2 && diff -r -x lost+found $W/m $W/m.out > $W/diff 2>&1
+  then echo "PASS $1 ($(echo "$r" | tail -1))"
+  else echo "FAIL $1 rc=$rc"; echo "$r" | head -8; head -12 $W/fsck; head -3 $W/diff; fail=1; fi
+}
+if [ "$1" != safety ]; then
+for t in 2 3 4; do
+  rm -f $W/i; truncate -s 300M $W/i
+  $W/t format $W/i $t >/dev/null && clean $W/i && echo "PASS format ext$t" || { echo "FAIL format ext$t"; head $W/fsck; fail=1; }
+  for d in / /lost+found; do debugfs -R "stat $d" $W/i 2>/dev/null | grep -q 'Mode: *0777' || { echo "FAIL mode $d ext$t"; fail=1; }; done
+  for seed in 1 2 3; do rm -f $W/j; truncate -s 300M $W/j; $W/t format $W/j $t >/dev/null; run "ext$t formatted by us, seed $seed" $W/j $seed 3000; done
+  rm -f $W/k; truncate -s 300M $W/k; mke2fs -q -F -t ext$t $W/k; run "ext$t formatted by mke2fs" $W/k 7 3000
+done
+rm -f $W/k; truncate -s 40M $W/k; mke2fs -q -F -t ext4 -b 1024 -O ^has_journal $W/k; run "ext4 1k blocks, nearly full" $W/k 11 3000
+rm -f $W/k; truncate -s 2G $W/k; $W/t format $W/k 4 >/dev/null && clean $W/k && echo "PASS format 2 GiB" || { echo FAIL 2G; fail=1; }
+fi
+if [ "$1" != stress ]; then
+# indexed directories and symlink rules
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/safety_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/s || exit 1
+mkdir -p $W/src/big $W/src/real/sub
+for i in $(seq 1 4000); do echo $i > $W/src/big/f$i; done
+echo keep > $W/src/real/inside; echo keep > $W/src/target; echo h > $W/src/hard1; ln $W/src/hard1 $W/src/hard2
+ln -s real $W/src/dirlink; ln -s target $W/src/filelink
+for t in "ext4" "ext3" "ext4 -O ^metadata_csum" "ext4 -b 1024"; do
+  rm -f $W/k; truncate -s 200M $W/k; mke2fs -q -F -t $t -N 40000 -d $W/src $W/k; e2fsck -fyD $W/k >/dev/null 2>&1
+  n=$(debugfs -R 'stat big' $W/k 2>/dev/null | grep -c 'Flags: 0x[0-9]*1[0-9a-f]\{3\}')
+  if timeout 300 $W/s $W/k >$W/log 2>&1 && clean $W/k; then echo "PASS safety, $t (indexed=$n)"
+  else echo "FAIL safety, $t"; head -8 $W/log; head -15 $W/fsck; fail=1; fi
+done
+fi
+# symlinks: relative, absolute, chains, loops, and a length on disk that is a lie
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/link_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/l || exit 1
+long=$(printf './%.0s' $(seq 1 60))target
+rm -rf $W/links $W/k; mkdir -p $W/links/dir; echo hello > $W/links/target
+ln -s target $W/links/rel; ln -s /target $W/links/abs; ln -s rel $W/links/chain; ln -s $long $W/links/long
+ln -s loop $W/links/loop; ln -s ../target $W/links/dir/up; ln -s $long $W/links/liar
+for t in ext4 ext3 ext2; do
+  rm -f $W/k; truncate -s 100M $W/k; mke2fs -q -F -t $t -d $W/links $W/k
+  debugfs -w -R 'set_inode_field liar size 100000' $W/k >/dev/null 2>&1
+  if $W/l $W/k > $W/log 2>&1; then echo "PASS symlinks, $t"; else echo "FAIL symlinks, $t"; head -15 $W/log; fail=1; fi
+done
+# new files and folders are readable and writable by every Linux user
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/modes_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/p || exit 1
+for t in ext4 ext3 ext2; do
+  rm -f $W/k; truncate -s 100M $W/k; mke2fs -q -F -t $t $W/k; debugfs -w -R 'mkdir d' $W/k >/dev/null 2>&1
+  ok=1; $W/p $W/k || ok=0
+  for w in d/f:0666 d/sub:0777; do debugfs -R "stat ${w%:*}" $W/k 2>/dev/null | grep -q "Mode: *${w#*:}" || ok=0; done
+  if [ $ok = 1 ] && clean $W/k; then echo "PASS new file modes, $t"; else echo "FAIL new file modes, $t"; fail=1; fi
+done
+rm -rf $W; exit $fail

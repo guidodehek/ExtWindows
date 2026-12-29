@@ -18,6 +18,20 @@
 #define EW_MAX_IO (1024u * 1024u)
 #define EW_IO_CHUNK (256u * 1024u)
 #define EW_IPC_TIMEOUT_MS 120000u
+/* one whole operation, including all the disk I/O the worker asks for while doing it */
+#define EW_OPERATION_TIMEOUT_MS (5u * 60u * 1000u)
+#define EW_MEMORY_LIMIT ((SIZE_T)2048 * 1024 * 1024)
+/* process creation mitigation policies (winbase.h names, spelled out for older headers) */
+#define EW_MITIGATIONS ((DWORD64)1 << 12        /* terminate on heap corruption */ \
+                      | (DWORD64)1 << 16        /* bottom-up ASLR */ \
+                      | (DWORD64)1 << 32        /* no extension point DLLs */ \
+                      | (DWORD64)1 << 36        /* no dynamic code */ \
+                      | (DWORD64)1 << 48        /* no non-system fonts */ \
+                      | (DWORD64)1 << 52        /* no images from remote shares */ \
+                      | (DWORD64)1 << 56)       /* no low integrity images */
+#ifndef PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+#define PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY 0x00020007
+#endif
 
 enum { EW_CMD = 1, EW_RESULT, EW_IO_READ, EW_IO_WRITE, EW_IO_FLUSH, EW_IO_RESULT, EW_HELLO };
 enum {
@@ -127,6 +141,7 @@ static int ew_rpc(efs_remote *r, DWORD op, const void *input, DWORD input_size,
     DWORD type, size;
     BYTE *body = NULL;
     int rc = -1;
+    ULONGLONG started;
     if (!r || !r->connected || input_size > EW_MAX_FRAME - sizeof(DWORD)) return -1;
     cmd = (BYTE *)malloc(sizeof(DWORD) + input_size);
     if (!cmd) return -1;
@@ -136,10 +151,13 @@ static int ew_rpc(efs_remote *r, DWORD op, const void *input, DWORD input_size,
     EnterCriticalSection(&r->lock);
     if (!r->connected) goto done;
     if (ew_write_frame(r->pipe, EW_CMD, cmd, sizeof op + input_size)) goto done;
+    started = GetTickCount64();
     for (;;) {
         DWORD sent_size;
         BYTE *reply = NULL;
         ew_io_reply ir;
+        /* a worker that keeps asking for I/O must not hold the service for ever */
+        if (GetTickCount64() - started > EW_OPERATION_TIMEOUT_MS) goto done;
         if (ew_read_frame(r->pipe, &type, &body, &size)) goto done;
         if (type == EW_RESULT) {
             if (size < sizeof(int32_t)) goto done;
@@ -614,7 +632,10 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     SID_AND_ATTRIBUTES restrict_sids[4];
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_ATTRIBUTES sa;
-    STARTUPINFOW si;
+    STARTUPINFOEXW si;
+    LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
+    SIZE_T attributes_size = 0;
+    DWORD64 mitigations = EW_MITIGATIONS;
     PROCESS_INFORMATION pi;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit;
     wchar_t exe[MAX_PATH], pipe_name[128], command[MAX_PATH + 256];
@@ -687,10 +708,23 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
 
     _snwprintf(command, MAX_PATH + 255, L"\"%ls\" efs-worker \"%ls\"", exe, pipe_name);
     command[MAX_PATH + 255] = 0;
-    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&si, 0, sizeof si); si.StartupInfo.cb = sizeof si;
     memset(&pi, 0, sizeof pi);
-    created = CreateProcessAsUserW(restricted, exe, command, NULL, NULL, FALSE,
-                                    CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attributes_size);
+    if (!attributes_size || !(attributes = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attributes_size))
+        || !InitializeProcThreadAttributeList(attributes, 1, 0, &attributes_size)) {
+        free(attributes);
+        goto fail;
+    }
+    if (UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                                  &mitigations, sizeof mitigations, NULL, NULL)) {
+        si.lpAttributeList = attributes;
+        created = CreateProcessAsUserW(restricted, exe, command, NULL, NULL, FALSE,
+                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                                       NULL, NULL, &si.StartupInfo, &pi);
+    }
+    DeleteProcThreadAttributeList(attributes);
+    free(attributes);
     ew_disable_privilege(SE_INCREASE_QUOTA_NAME);
     ew_disable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
     if (!created) goto fail;
@@ -701,8 +735,11 @@ int efs_remote_start(efs_remote *r, efs_broker_io_fn io, void *io_ctx)
     if (!r->job) goto fail;
     memset(&job_limit, 0, sizeof job_limit);
     job_limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                                               | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                                               | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                                               | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                                               | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     job_limit.BasicLimitInformation.ActiveProcessLimit = 1;
+    job_limit.ProcessMemoryLimit = EW_MEMORY_LIMIT;
     if (!SetInformationJobObject(r->job, JobObjectExtendedLimitInformation,
                                  &job_limit, sizeof job_limit)
         || !AssignProcessToJobObject(r->job, r->process)) goto fail;

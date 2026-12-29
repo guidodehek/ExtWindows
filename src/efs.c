@@ -464,6 +464,66 @@ int efs_getattr(efs *v, uint32_t ino, efs_stat *st)
     return EFS_OK;
 }
 
+/* Symlinks are followed here rather than with ext2fs_namei_follow, which reads one block
+   for a long link but trusts the length stored on disk, so a damaged or crafted volume
+   makes it read past its buffer. */
+#define MAX_LINKS 8
+
+/* The target of symlink ino, at most one block long. NULL if it cannot be trusted. */
+static char *link_target(efs *v, const struct ext2_inode *in, ext2_ino_t ino, size_t *len)
+{
+    struct ext2_inode copy = *in;
+    uint64_t size = EXT2_I_SIZE(&copy);
+    blk64_t block = 0;
+    char *buf;
+
+    if (!size || size >= v->fs->blocksize || (in->i_flags & EXT4_INLINE_DATA_FL)) return NULL;
+    if (!(buf = malloc(v->fs->blocksize))) return NULL;
+    if (ext2fs_is_fast_symlink(&copy)) {
+        if (size >= sizeof copy.i_block) goto fail;
+        memcpy(buf, copy.i_block, (size_t)size);
+    } else if (ext2fs_bmap2(v->fs, ino, &copy, NULL, 0, 0, NULL, &block) || !block
+               || block >= ext2fs_blocks_count(v->fs->super)
+               || io_channel_read_blk64(v->fs->io, block, 1, buf)) goto fail;
+    *len = (size_t)size;
+    return buf;
+fail:
+    free(buf);
+    return NULL;
+}
+
+/* Follows path from dir. links counts every link followed, so loops and chains end. */
+static int resolve(efs *v, ext2_ino_t dir, const char *path, size_t len, int *links, ext2_ino_t *out)
+{
+    size_t i = 0;
+    ext2_ino_t at = dir;
+
+    if (len && path[0] == '/') at = EXT2_ROOT_INO;
+    while (i < len) {
+        size_t start;
+        ext2_ino_t ino;
+        struct ext2_inode in;
+        while (i < len && path[i] == '/') i++;
+        start = i;
+        while (i < len && path[i] != '/') i++;
+        if (i == start) break;
+        if (i - start > 255 || ext2fs_lookup(v->fs, at, path + start, (int)(i - start), NULL, &ino)
+            || ext2fs_read_inode(v->fs, ino, &in)) return -1;
+        if (LINUX_S_ISLNK(in.i_mode)) {
+            size_t n = 0;
+            char *target;
+            int r;
+            if (++*links > MAX_LINKS || !(target = link_target(v, &in, ino, &n))) return -1;
+            r = resolve(v, at, target, n, links, &ino);
+            free(target);
+            if (r) return -1;
+        }
+        at = ino;
+    }
+    *out = at;
+    return 0;
+}
+
 int efs_child(efs *v, const efs_node *dir, const efs_ent *e, efs_node *out)
 {
     struct ext2_inode in;
@@ -481,8 +541,9 @@ int efs_child(efs *v, const efs_node *dir, const efs_ent *e, efs_node *out)
     if (ext2fs_read_inode(v->fs, e->ino, &in)) return EFS_IO;
     if (LINUX_S_ISLNK(in.i_mode)) {
         ext2_ino_t target = 0;
-        /* libext2fs bounds the link count; a broken or looping link stays a link */
-        if (!ext2fs_namei_follow(v->fs, EXT2_ROOT_INO, dir->ino, n.name, &target) && target != e->ino
+        int links = 0;
+        /* a broken or looping link stays a link */
+        if (!resolve(v, dir->ino, n.name, (size_t)n.name_len, &links, &target) && target != e->ino
             && !efs_getattr(v, target, &st)) {
             int seen = 0;
             if (LINUX_S_ISDIR(st.mode))

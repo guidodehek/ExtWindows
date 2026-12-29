@@ -23,6 +23,8 @@
 #include "ext.h"
 #include "efs_worker.h"
 #include "broker_range.h"
+#include "name_check.h"
+#include "path_list.h"
 
 #define EXTWINDOWS_VERSION "0.4.1"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
@@ -697,7 +699,7 @@ static NTSTATUS op_read_dir(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR pattern, PWSTR
     if (r) { LEAVE(m); return STATUS_DISK_CORRUPT_ERROR; }
     for (i = 0; i < page.count; i++) {
         size_t n = page.entry[i].name_len;
-        if (n >= EFS_NAME) continue;
+        if (n >= EFS_NAME || !broker_name_ok((const uint16_t *)page.entry[i].name, n)) continue;
         memset(&e, 0, sizeof e);
         if (info_from_stat(page.entry[i].ino, &page.entry[i].st, &e.d.FileInfo)) continue;
         e.d.Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + n * sizeof(WCHAR));
@@ -1520,56 +1522,84 @@ static int stop_service(SC_HANDLE s)
 static int update_path(int install, const wchar_t *dir)
 {
     HKEY key;
-    wchar_t path[8192], next[8192], *p, *q;
-    DWORD type = REG_EXPAND_SZ, bytes = sizeof path, used = 0;
-    int found = 0;
-    LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-        0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
-    if (r != ERROR_SUCCESS) return 1;
-    r = RegQueryValueExW(key, L"Path", NULL, &type, (BYTE *)path, &bytes);
-    if (r != ERROR_SUCCESS || bytes < sizeof(wchar_t) || bytes > sizeof path) {
-        RegCloseKey(key); return 1;
-    }
-    path[(bytes / sizeof(wchar_t)) - 1] = 0;
-    next[0] = 0;
-    for (p = path; *p; p = *q ? q + 1 : q) {
-        wchar_t item[1024];
-        size_t n;
-        q = wcschr(p, L';');
-        if (!q) q = p + wcslen(p);
-        n = (size_t)(q - p);
-        if (n >= sizeof item / sizeof item[0]) n = sizeof item / sizeof item[0] - 1;
-        wmemcpy(item, p, n); item[n] = 0;
-        while (n && item[n - 1] == L' ') item[--n] = 0;
-        if (!_wcsicmp(item, dir)) { found = 1; if (!install) continue; }
-        if (!n) continue;
-        if (used) next[used++] = L';';
-        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
-        wmemcpy(next + used, item, n); used += (DWORD)n; next[used] = 0;
-        if (!*q) break;
-    }
-    if (install && !found) {
-        size_t n = wcslen(dir);
-        if (used && used + 1 < sizeof next / sizeof next[0]) next[used++] = L';';
-        if (used + n >= sizeof next / sizeof next[0]) { RegCloseKey(key); return 1; }
-        wcscpy(next + used, dir);
-    }
-    r = RegSetValueExW(key, L"Path", 0, type, (const BYTE *)next,
-                       (DWORD)((wcslen(next) + 1) * sizeof(wchar_t)));
-    RegCloseKey(key);
-    if (r == ERROR_SUCCESS) {
+    wchar_t *path = NULL, *next = NULL;
+    DWORD type = 0, bytes = 0;
+    size_t cap;
+    int rc = 1;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+                      0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return 1;
+    if (RegQueryValueExW(key, L"Path", NULL, &type, NULL, &bytes) != ERROR_SUCCESS
+        || (type != REG_SZ && type != REG_EXPAND_SZ)) goto done;
+    /* one extra character, because the stored value may lack its terminator */
+    if (!(path = (wchar_t *)calloc(bytes / sizeof(wchar_t) + 1, sizeof(wchar_t)))
+        || RegQueryValueExW(key, L"Path", NULL, &type, (BYTE *)path, &bytes) != ERROR_SUCCESS) goto done;
+    cap = wcslen(path) + wcslen(dir) + 2;
+    if (!(next = (wchar_t *)malloc(cap * sizeof(wchar_t))) || path_list_edit(path, dir, install, next, cap)) goto done;
+    if (wcscmp(path, next)) {
         DWORD_PTR ignored;
+        if (RegSetValueExW(key, L"Path", 0, type, (const BYTE *)next,
+                           (DWORD)((wcslen(next) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) goto done;
         SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
                             SMTO_ABORTIFHUNG, 5000, &ignored);
-        return 0;
     }
-    return 1;
+    rc = 0;
+done:
+    free(path);
+    free(next);
+    RegCloseKey(key);
+    return rc;
+}
+
+/* The service and its worker never use the network, so Windows Firewall blocks the program.
+   This stops a taken over worker from sending anything out. */
+#define FIREWALL_RULE L"ExtWindows (no network)"
+static int netsh(const wchar_t *args)
+{
+    wchar_t system[MAX_PATH], exe[MAX_PATH], command[2 * MAX_PATH + 256];
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    DWORD code = 1;
+    UINT n = GetSystemDirectoryW(system, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 1;
+    _snwprintf(exe, MAX_PATH - 1, L"%ls\\netsh.exe", system);
+    exe[MAX_PATH - 1] = 0;
+    _snwprintf(command, 2 * MAX_PATH + 255, L"\"%ls\" advfirewall firewall %ls", exe, args);
+    command[2 * MAX_PATH + 255] = 0;
+    si.cb = sizeof si;
+    if (!CreateProcessW(exe, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return 1;
+    if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code != 0;
+}
+
+static int firewall_block(int install, const wchar_t *exe)
+{
+    wchar_t args[MAX_PATH + 160];
+    netsh(L"delete rule name=\"" FIREWALL_RULE L"\"");       /* fails if there is none yet */
+    if (!install) return 0;
+    _snwprintf(args, MAX_PATH + 159, L"add rule name=\"" FIREWALL_RULE L"\" dir=out action=block program=\"%ls\"", exe);
+    args[MAX_PATH + 159] = 0;
+    return netsh(args);
+}
+
+/* The uninstall helper is written here, never copied from the folder the installer ran from. */
+static int write_uninstall_script(const wchar_t *path)
+{
+    static const char script[] = "@echo off\r\n\"%~dp0ExtWindows.exe\" uninstall\r\npause\r\n";
+    DWORD written = 0;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    int ok;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    ok = WriteFile(h, script, sizeof script - 1, &written, NULL) && written == sizeof script - 1;
+    CloseHandle(h);
+    return ok ? 0 : -1;
 }
 
 static int setup(int install, const wchar_t *reader)
 {
-    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], script[MAX_PATH], target_script[MAX_PATH], *slash, *programs = NULL;
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], command[MAX_PATH + 256], params[256], target_script[MAX_PATH], *programs = NULL;
     SC_HANDLE scm, s;
     int rc = 1;
 
@@ -1628,16 +1658,13 @@ static int setup(int install, const wchar_t *reader)
         CreateDirectoryW(dir, NULL);
         if (_wcsicmp(self, exe) && !CopyFileW(self, exe, FALSE)) goto done;
         /* Keep the uninstall helper beside the installed executable. */
-        wcscpy(script, self);
-        slash = wcsrchr(script, L'\\');
-        if (!slash) goto done;
-        wcscpy(slash + 1, L"uninstall.cmd");
         _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
         target_script[MAX_PATH - 1] = 0;
-        if (_wcsicmp(script, target_script) && !CopyFileW(script, target_script, FALSE)) {
-            logline(L"could not copy uninstall.cmd to %ls (error %lu)", target_script, GetLastError());
+        if (write_uninstall_script(target_script)) {
+            logline(L"could not write %ls (error %lu)", target_script, GetLastError());
             goto done;
         }
+        if (firewall_block(1, exe)) logline(L"could not add the firewall rule that keeps ExtWindows off the network");
         if (!s) s = CreateServiceW(scm, SERVICE, L"ExtWindows (Linux partitions)", SERVICE_ALL_ACCESS,
                                    SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                    command, NULL, NULL, NULL, NULL, NULL);
@@ -1652,6 +1679,7 @@ static int setup(int install, const wchar_t *reader)
     } else {
         if (s && !DeleteService(s)) goto done;
         explorer_menu(0, exe);
+        firewall_block(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
         if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
         _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
