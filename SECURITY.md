@@ -11,9 +11,10 @@ Only the latest version is supported.
 ## What is trusted
 
 - A disk that is plugged in is **not** trusted. It is parsed in a restricted process.
-- Administrators are trusted. Only they can install, format and allow writing.
-- Users who may access the drives can read them, and write where an administrator
-  allowed it. Linux permissions are not enforced for them.
+- Administrators are trusted. Only they can install, format and
+  make a partition read-only or writable again.
+- Users who may access the drives can read and write them, unless an administrator
+  made a partition read-only. Linux permissions are not enforced for them.
 
 ## Known limits
 

@@ -26,7 +26,7 @@
 #include "name_check.h"
 #include "path_list.h"
 
-#define EXTWINDOWS_VERSION "0.4.1"
+#define EXTWINDOWS_VERSION "0.5.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
 #define SERVICE L"ExtWindows"
 #define PIPE_NAME L"\\\\.\\pipe\\ExtWindows"
@@ -61,9 +61,10 @@ static int load_winfsp(void)
 
 static void logline(const wchar_t *fmt, ...);
 
-/* Partitions an administrator allowed writing to, by file system UUID. Only
-   administrators can change HKLM, so a standard user cannot add one. */
-#define WRITABLE_KEY L"SOFTWARE\\ExtWindows\\Writable"
+/* Partitions are writable unless an administrator made them read-only. Those are listed
+   here by file system UUID; only administrators can change HKLM. */
+#define SETTINGS_KEY L"SOFTWARE\\ExtWindows"
+#define READ_ONLY_KEY SETTINGS_KEY L"\\ReadOnly"
 
 static void uuid_name(const uint8_t uuid[16], wchar_t out[33])
 {
@@ -72,13 +73,16 @@ static void uuid_name(const uint8_t uuid[16], wchar_t out[33])
     out[32] = 0;
 }
 
-static int writing_allowed(const uint8_t uuid[16])
+static int marked_read_only(const uint8_t uuid[16])
 {
     wchar_t name[33];
     DWORD value = 0, size = sizeof value;
+    LONG r;
     uuid_name(uuid, name);
-    return !RegGetValueW(HKEY_LOCAL_MACHINE, WRITABLE_KEY, name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
-                         NULL, &value, &size) && value == 1;
+    r = RegGetValueW(HKEY_LOCAL_MACHINE, READ_ONLY_KEY, name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                     NULL, &value, &size);
+    /* if the setting exists but cannot be read, do not write */
+    return r != ERROR_FILE_NOT_FOUND && !(r == ERROR_SUCCESS && value == 0);
 }
 
 /* needs elevation */
@@ -87,12 +91,12 @@ static int set_writing(const wchar_t *name, int allowed)
     HKEY key;
     DWORD one = 1;
     LONG r;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, WRITABLE_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, READ_ONLY_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
                         NULL, &key, NULL)) return -1;
-    r = allowed ? RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&one, sizeof one)
-                : RegDeleteValueW(key, name);
+    r = allowed ? RegDeleteValueW(key, name)
+                : RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&one, sizeof one);
     RegCloseKey(key);
-    return r == ERROR_SUCCESS || (!allowed && r == ERROR_FILE_NOT_FOUND) ? 0 : -1;
+    return r == ERROR_SUCCESS || (allowed && r == ERROR_FILE_NOT_FOUND) ? 0 : -1;
 }
 
 static void logline(const wchar_t *fmt, ...)
@@ -791,10 +795,10 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     memset(m, 0, sizeof *m);
     m->src = *src; m->src.write_allowed = 0; m->disk = disk; m->base = src->base;
     if (disk >= 0) hide_raw_drive(m);
-    if (write && disk >= 0 && (broker_read_uuid(&m->src, broker_uuid) || !writing_allowed(broker_uuid))) {
+    if (write && disk >= 0 && (broker_read_uuid(&m->src, broker_uuid) || marked_read_only(broker_uuid))) {
         write = 0;
-        logline(L"disk %d: mounting read-only; an administrator can allow writing with "
-                L"\"ExtWindows allow-write <X:>\"", disk);
+        logline(L"disk %d: mounting read-only as set by an administrator "
+                L"(\"ExtWindows allow-write <X:>\" undoes that)", disk);
     }
     if (write && disk >= 0) {
         m->nlocks = lock_volumes(disk, src->base, src->len, m->locks);
@@ -1587,7 +1591,9 @@ static int firewall_block(int install, const wchar_t *exe)
 /* The uninstall helper is written here, never copied from the folder the installer ran from. */
 static int write_uninstall_script(const wchar_t *path)
 {
-    static const char script[] = "@echo off\r\n\"%~dp0ExtWindows.exe\" uninstall\r\npause\r\n";
+    /* one line, because cmd reads a script line by line and this one gets deleted */
+    static const char script[] =
+        "@cd /d \"%SystemRoot%\" & \"%~dp0ExtWindows.exe\" uninstall & pause & exit /b\r\n";
     DWORD written = 0;
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     int ok;
@@ -1595,6 +1601,49 @@ static int write_uninstall_script(const wchar_t *path)
     ok = WriteFile(h, script, sizeof script - 1, &written, NULL) && written == sizeof script - 1;
     CloseHandle(h);
     return ok ? 0 : -1;
+}
+
+/* Deletes the settings and every file ExtWindows put on this computer. The program cannot
+   delete itself while it runs, so a command prompt removes the folder once it has exited. */
+static int remove_leftovers(const wchar_t *dir, const wchar_t *programs)
+{
+    static const wchar_t *old_files[] = { L"ext4mount.exe", L"ext4mount.log", L"uninstall.cmd" };
+    wchar_t system[MAX_PATH], shell[MAX_PATH], command[4 * MAX_PATH + 256], path[MAX_PATH];
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    UINT n;
+    int i;
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, SETTINGS_KEY L"\\ReadOnly", KEY_WOW64_64KEY, 0);
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, SETTINGS_KEY L"\\Writable", KEY_WOW64_64KEY, 0);
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, SETTINGS_KEY, KEY_WOW64_64KEY, 0);
+
+    /* the folder of the program's earlier name */
+    for (i = 0; i < (int)(sizeof old_files / sizeof old_files[0]); i++) {
+        _snwprintf(path, MAX_PATH - 1, L"%ls\\Ext4Mount\\%ls", programs, old_files[i]);
+        path[MAX_PATH - 1] = 0;
+        DeleteFileW(path);
+    }
+    _snwprintf(path, MAX_PATH - 1, L"%ls\\Ext4Mount", programs);
+    path[MAX_PATH - 1] = 0;
+    RemoveDirectoryW(path);
+
+    n = GetSystemDirectoryW(system, MAX_PATH);
+    if (!n || n >= MAX_PATH) return -1;
+    SetCurrentDirectoryW(system);            /* do not keep the folder in use */
+    _snwprintf(shell, MAX_PATH - 1, L"%ls\\cmd.exe", system);
+    shell[MAX_PATH - 1] = 0;
+    /* try once a second for two minutes; stop as soon as the folder is gone, so that a new
+       installation made in the meantime is left alone */
+    _snwprintf(command, 4 * MAX_PATH + 255,
+               L"\"%ls\" /d /s /c \"for /l %%i in (1,1,120) do @((if not exist \"%ls\" exit) & "
+               L"\"%ls\\ping.exe\" -n 2 127.0.0.1 >nul & rmdir /s /q \"%ls\" 2>nul)\"",
+               shell, dir, system, dir);
+    command[4 * MAX_PATH + 255] = 0;
+    si.cb = sizeof si;
+    if (!CreateProcessW(shell, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, system, &si, &pi)) return -1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
 }
 
 static int setup(int install, const wchar_t *reader)
@@ -1681,10 +1730,14 @@ static int setup(int install, const wchar_t *reader)
         explorer_menu(0, exe);
         firewall_block(0, exe);
         if (update_path(0, dir)) logline(L"could not remove %ls from the system PATH", dir);
-        if (!DeleteFileW(exe)) MoveFileExW(exe, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-        _snwprintf(target_script, MAX_PATH, L"%ls\\uninstall.cmd", dir);
-        target_script[MAX_PATH - 1] = 0;
-        DeleteFileW(target_script);
+        if (FAILED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &programs))) goto done;
+        if (remove_leftovers(dir, programs)) {
+            wprintf(L"Could not remove %ls; delete it by hand.\n", dir);
+            CoTaskMemFree(programs);
+            goto done;
+        }
+        CoTaskMemFree(programs);
+        programs = NULL;
         rc = 0;
     }
 done:

@@ -50,20 +50,23 @@ user's SID as the argument instead.
 
 ### Writing
 
-Partitions are mounted **read-only** until an administrator allows writing:
+Partitions are mounted **writable**. An administrator can make one read-only, and
+undo that:
 
 ```console
-ExtWindows.exe allow-write L:
 ExtWindows.exe deny-write L:
+ExtWindows.exe allow-write L:
 ```
 
-The drive menu has the same commands (**Allow writing**, **Make read-only**). The
-choice is stored per file system (by UUID) and the drive is mounted again. A
-partition formatted with ExtWindows is writable straight away.
+The drive menu has the same commands (**Make read-only**, **Allow writing**). The
+choice is stored per file system (by UUID) and the drive is mounted again.
+`install --read-only` mounts everything read-only, for looking at a disk without
+changing it.
 
-Linux permissions are not enforced for Windows users. Allowing writes on a Linux
-system partition lets them change any file in that installation, including
-passwords and programs that run as root.
+Linux permissions are not enforced for Windows users. Anyone who can access a
+Linux system partition can change any file in that installation, including
+passwords and programs that run as root. Make such partitions read-only unless
+you need to write to them.
 
 There is no manual image-mount command. Linux partitions are mounted automatically
 by the service when detected. To disconnect an ExtWindows drive, use **Unmount**
@@ -227,15 +230,18 @@ still read files that every Windows user can read. See `SECURITY.md`.
 
 ## Uninstall
 
-Run `uninstall.cmd` as an administrator.
+Run `uninstall.cmd`, or `ExtWindows.exe uninstall`. This removes the service, the
+drive menu, the `PATH` entry, the firewall rule, the settings, and the
+`C:\Program Files\ExtWindows` folder including the log. The folder disappears a
+few seconds after the command finishes. WinFsp is not removed.
 
 ## Source and licence
 
 ExtWindows is licensed under **GPL-3.0-or-later**.
 
 - **Build** (mingw-w64): `E2SRC=<e2fsprogs 1.47.4> sh build.sh`
-- **Tests:** `E2=<native e2fsprogs build> sh test/run.sh` and
-  `sh test/crash.sh`
+- **Tests:** `E2=<native e2fsprogs build> sh tests/run.sh` and
+  `sh tests/crash.sh`
 - Uses libext2fs from [e2fsprogs 1.47.4](https://github.com/tytso/e2fsprogs)
   (LGPL-2).
 - Inspired by Ext4Windows by Mateuscruz19.
