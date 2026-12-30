@@ -90,9 +90,8 @@ ExtWindows.exe unmount L:
 ```
 
 Before stopping the WinFsp dispatcher, ExtWindows performs a final filesystem
-sync. A normal unmount is refused while ExtWindows still has open file or
-directory handles. The command reports the paths of tracked open files and
-directories to help identify what is keeping the volume busy.
+sync. A normal unmount is refused while files on the drive are open, and lists
+them. Open folders, such as an Explorer window showing the drive, do not block it.
 
 A user allowed to access the mounted drive can perform a normal unmount without
 elevation. In the default all-users installation, this means any interactive user;
@@ -122,48 +121,26 @@ These commands require administrator privileges:
 
 ```console
 ExtWindows.exe list
-ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label] [-y]
+ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]
 ```
 
-The `list` command displays disks and partitions. The command-line formatter
-takes the disk number, partition number, filesystem type and an optional label.
-You must type `FORMAT` to confirm unless you explicitly pass `-y`.
+The `list` command displays disks, partitions, what they hold and their drive
+letters. The formatter takes the disk number, partition number, filesystem type
+and an optional label. You must type `FORMAT` to confirm unless you explicitly
+pass `-y`.
 
-You can also open the interactive formatter using **Format...** in the
-ExtWindows drive context menu. It opens an elevated partition selector; only
-partitions of Linux type are accepted.
+You can format a Windows data partition (NTFS, exFAT, FAT) as ext, and an ext
+partition as NTFS, exFAT or FAT. The partition type is changed to match. NTFS,
+exFAT and FAT are created by Windows itself. FAT32 is limited to 32 GB and FAT
+to 4 GB. System, boot, recovery, reserved and hidden partitions are refused, as
+is the partition Windows runs from. A whole disk without a partition table is
+not supported.
+
+You can also open the interactive formatter using **Format...** in a drive's
+context menu. It opens an elevated partition selector.
 
 Format progress reports the elapsed time spent in each filesystem-creation
 phase, which can help identify slow stages.
-
-### Preparing a partition
-
-If a partition is not identified as a Linux partition, you can change its type
-using DiskPart. Run DiskPart as administrator and select the intended disk and
-partition:
-
-```text
-list disk
-select disk N
-list partition
-select partition M
-```
-
-Then set the partition type. Use the GPT identifier for a GPT disk:
-
-```text
-set id=0FC63DAF-8483-4772-8E79-3D69D8477DE4
-```
-
-For an MBR disk, use:
-
-```text
-set id=83
-```
-
-**Check the disk and partition numbers carefully. Formatting erases the
-selected partition. Make sure you have selected the correct device before
-proceeding.**
 
 ## Journaling and data safety
 

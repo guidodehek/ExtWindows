@@ -12,7 +12,8 @@ Only the latest version is supported.
 
 - A disk that is plugged in is **not** trusted. It is parsed in a restricted process.
 - Administrators are trusted. Only they can install, format and
-  make a partition read-only or writable again.
+  make a partition read-only or writable again. Formatting can erase Windows data
+  partitions, so check the disk and partition numbers before confirming.
 - Users who may access the drives can read and write them, unless an administrator
   made a partition read-only. Linux permissions are not enforced for them.
 

@@ -33,7 +33,17 @@ static DRIVE_LAYOUT_INFORMATION_EX *layout(HANDLE h)
     return NULL;
 }
 
-/* only partitions typed for Linux may be formatted */
+/* file systems that can be made: 2 to 4 are ext, the others are made by Windows */
+enum { FS_NTFS = 5, FS_EXFAT, FS_FAT32, FS_FAT };
+static const wchar_t *const fs_names[] = {L"ext2", L"ext3", L"ext4", L"ntfs", L"exfat", L"fat32", L"fat"};
+
+static int parse_type(const wchar_t *s)
+{
+    int i;
+    for (i = 0; i < 7; i++) if (!_wcsicmp(s, fs_names[i])) return i + 2;
+    return 0;
+}
+
 static int is_linux(const PARTITION_INFORMATION_EX *p)
 {
     if (p->PartitionStyle == PARTITION_STYLE_MBR) return p->Mbr.PartitionType == 0x83;
@@ -68,6 +78,153 @@ static int format_partition_range_valid(const DRIVE_LAYOUT_INFORMATION_EX *layou
     return 1;
 }
 
+static const GUID basic_data = {0xebd0a0a2, 0xb9e5, 0x4433, {0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7}};
+
+/* an ordinary Windows data partition: not system, boot, recovery or reserved */
+static int is_windows_data(const PARTITION_INFORMATION_EX *p)
+{
+    if (p->PartitionStyle == PARTITION_STYLE_MBR) {
+        BYTE t = p->Mbr.PartitionType;
+        return t == 0x01 || t == 0x04 || t == 0x06 || t == 0x07 || t == 0x0B || t == 0x0C || t == 0x0E;
+    }
+    /* platform required, shadow copy, hidden and no-drive-letter mark partitions to leave alone */
+    return p->PartitionStyle == PARTITION_STYLE_GPT && IsEqualGUID(&p->Gpt.PartitionType, &basic_data)
+        && !(p->Gpt.Attributes & 0xE000000000000001ULL);
+}
+
+/* 1 if the volume at X: lies over the range, 0 if not, -1 if Windows cannot say.
+   *on_disk is set when it is anywhere on that disk. */
+static int letter_over(wchar_t letter, int disk, uint64_t base, uint64_t len, int *on_disk)
+{
+    union { VOLUME_DISK_EXTENTS v; BYTE b[sizeof(VOLUME_DISK_EXTENTS) + 16 * sizeof(DISK_EXTENT)]; } x;
+    wchar_t path[] = L"\\\\.\\C:";
+    HANDLE h;
+    DWORD got, i;
+    int over = 0;
+    path[4] = letter;
+    h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (!DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &x, sizeof x, &got, NULL)) over = -1;
+    else for (i = 0; i < x.v.NumberOfDiskExtents; i++) {
+        const DISK_EXTENT *e = &x.v.Extents[i];
+        if ((int)e->DiskNumber != disk) continue;
+        if (on_disk) *on_disk = 1;
+        if ((uint64_t)e->StartingOffset.QuadPart < base + len
+            && (uint64_t)e->StartingOffset.QuadPart + e->ExtentLength.QuadPart > base) over = 1;
+    }
+    CloseHandle(h);
+    return over;
+}
+
+/* NULL if the partition may be formatted, otherwise why not */
+static const char *protected_partition(int disk, const PARTITION_INFORMATION_EX *p)
+{
+    wchar_t windows[MAX_PATH];
+    uint64_t base = (uint64_t)p->StartingOffset.QuadPart, len = (uint64_t)p->PartitionLength.QuadPart;
+    int on_disk = 0, over;
+    if (!is_linux(p) && !is_windows_data(p))
+        return "system, recovery, reserved and other special partitions are never formatted";
+    if (!GetWindowsDirectoryW(windows, MAX_PATH)) return "cannot tell where Windows is installed";
+    over = letter_over(windows[0], disk, base, len, &on_disk);
+    if (over < 0) return "cannot tell where Windows is installed";
+    if (over) return "Windows runs from it";
+    if (on_disk && p->PartitionStyle == PARTITION_STYLE_MBR && p->Mbr.BootIndicator)
+        return "Windows may start from it";
+    return NULL;
+}
+
+/* " E:" and so on, so the user can tell which drive is meant */
+static void drive_letters(int disk, uint64_t base, uint64_t len, wchar_t out[80])
+{
+    DWORD drives = GetLogicalDrives();
+    int i, n = 0;
+    out[0] = 0;
+    for (i = 0; i < 26 && n < 70; i++)
+        if ((drives >> i & 1) && letter_over((wchar_t)(L'A' + i), disk, base, len, NULL) == 1)
+            n += _snwprintf(out + n, 79 - n, L"  %c:", L'A' + i);
+}
+
+/* runs a PowerShell script made of fixed text and numbers only; user text goes in the
+   environment, where it cannot be taken for code */
+static int powershell(const wchar_t *script)
+{
+    wchar_t exe[MAX_PATH], line[2048];
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    DWORD code = 1;
+    if (!GetSystemDirectoryW(exe, MAX_PATH - 45)) return -1;
+    wcscat(exe, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+    if (_snwprintf(line, 2047, L"\"%ls\" -NoProfile -NonInteractive -Command \"%ls\"", exe, script) < 0) return -1;
+    line[2047] = 0;
+    si.cb = sizeof si;
+    if (!CreateProcessW(exe, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code ? -1 : 0;
+}
+
+/* the partition is picked by where it starts, so no other can be meant */
+#define SELECT L"$ErrorActionPreference='Stop'; $p = @(Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu); " \
+               L"if ($p.Count -ne 1) { exit 2 }; "
+
+/* tells Windows what the partition now holds */
+static int set_partition_type(int disk, const PARTITION_INFORMATION_EX *p, int type)
+{
+    wchar_t script[1024], how[80];
+    if (p->PartitionStyle == PARTITION_STYLE_MBR)
+        _snwprintf(how, 80, L"-MbrType %d", type <= 4 ? 0x83 : type == FS_FAT32 ? 0x0C : type == FS_FAT ? 0x0E : 0x07);
+    else
+        _snwprintf(how, 80, L"-GptType '{%ls}'", type <= 4 ? L"0fc63daf-8483-4772-8e79-3d69d8477de4"
+                                                           : L"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7");
+    how[79] = 0;
+    if (_snwprintf(script, 1023, SELECT L"$p[0] | Set-Partition %ls", disk,
+                   (unsigned long long)p->StartingOffset.QuadPart, how) < 0) return -1;
+    script[1023] = 0;
+    return powershell(script);
+}
+
+static int windows_format(int disk, const PARTITION_INFORMATION_EX *p, int type, const wchar_t *label)
+{
+    wchar_t script[1536];
+    if (!SetEnvironmentVariableW(L"EXTWINDOWS_LABEL", label[0] ? label : NULL)) label = L"";
+    /* the new volume takes a moment to appear */
+    if (_snwprintf(script, 1535, SELECT
+            L"for ($i = 0; ; $i++) { try { $p[0] | Format-Volume -FileSystem %ls %ls -Force -Confirm:$false | Out-Null; break } "
+            L"catch { if ($i -ge 9) { Write-Host $_; exit 1 }; Start-Sleep 1; Update-HostStorageCache } }; "
+            L"$q = Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu; "
+            L"if (-not $q.DriveLetter) { try { $q | Add-PartitionAccessPath -AssignDriveLetter } catch { } }",
+            disk, (unsigned long long)p->StartingOffset.QuadPart, fs_names[type - 2],
+            label[0] ? L"-NewFileSystemLabel $env:EXTWINDOWS_LABEL" : L"",
+            disk, (unsigned long long)p->StartingOffset.QuadPart) < 0) return -1;
+    script[1535] = 0;
+    return powershell(script);
+}
+
+/* removes what would identify the old file system at either end of the partition */
+static int wipe_signatures(source *s)
+{
+    static uint8_t zero[65536];
+    return raw_io(s, 0, zero, sizeof zero, 1) || raw_io(s, s->len - 4096, zero, 4096, 1)
+           || !FlushFileBuffers(s->h) ? -1 : 0;
+}
+
+/* NULL if the file system can be made with this label on a partition of this size */
+static const char *unsuitable(int type, const char *label, const wchar_t *wide, uint64_t size)
+{
+    size_t i;
+    if (type <= 4) return strlen(label) > 16 ? "An ext label is at most 16 bytes." : NULL;
+    if (type == FS_FAT32 && size > (32ULL << 30)) return "Windows makes FAT32 only up to 32 GB. Use exfat.";
+    if (type == FS_FAT && size > (4ULL << 30)) return "FAT is only for partitions up to 4 GB. Use exfat or fat32.";
+    if (wcslen(wide) > (type == FS_NTFS ? 32u : 11u))
+        return type == FS_NTFS ? "An NTFS label is at most 32 characters." : "A FAT or exFAT label is at most 11 characters.";
+    for (i = 0; wide[i]; i++)
+        if (!iswalnum(wide[i]) && !wcschr(L" _-.", wide[i]))
+            return "Use only letters, digits, spaces, '_', '-' and '.' in this label.";
+    return NULL;
+}
+
 static void list_partitions(void)
 {
     int disk;
@@ -83,8 +240,11 @@ static void list_partitions(void)
                 if (!format_partition_range_valid(l, i, s.disk_len)) continue;
                 s.base = (uint64_t)p->StartingOffset.QuadPart;
                 s.len = (uint64_t)p->PartitionLength.QuadPart;
-                wprintf(L"disk %d  partition %lu  %8.1f GB  %hs%ls\n", disk, p->PartitionNumber,
-                        s.len / 1e9, contents(&s), is_linux(p) ? L"  [Linux type, can be formatted]" : L"");
+                wchar_t letters[80];
+                drive_letters(disk, s.base, s.len, letters);
+                wprintf(L"disk %d  partition %lu  %8.1f GB  %-22hs%-8ls%ls\n", disk, p->PartitionNumber,
+                        s.len / 1e9, contents(&s), letters,
+                        protected_partition(disk, p) ? L"  [protected]" : L"  [can be formatted]");
             }
             free(l);
         }
@@ -114,7 +274,8 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     DRIVE_LAYOUT_INFORMATION_EX *l;
     PARTITION_INFORMATION_EX *p = NULL;
     HANDLE locks[MAX_LOCKS];
-    wchar_t answer[32] = {0};
+    wchar_t answer[32] = {0}, wide[64] = {0}, letters[80];
+    const char *why;
     DWORD i;
     int nlocks = 0, was_running, rc = 1;
 
@@ -125,15 +286,17 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             && format_partition_range_valid(l, i, s.disk_len))
             p = &l->PartitionEntry[i];
     if (!p) { wprintf(L"No such partition.\n"); goto out; }
-    if (!is_linux(p)) {
-        wprintf(L"Refused: this partition is not of a Linux type (MBR 83 or GPT Linux data).\n"
-                L"That protects Windows partitions. Set the type with diskpart first (see README).\n");
+    if ((why = protected_partition(disk, p))) { wprintf(L"Refused: %hs.\n", why); goto out; }
+    if (!MultiByteToWideChar(CP_UTF8, 0, label, -1, wide, 64)) { wprintf(L"The label is too long.\n"); goto out; }
+    if ((why = unsuitable(type, label, wide, (uint64_t)p->PartitionLength.QuadPart))) {
+        wprintf(L"%hs\n", why);
         goto out;
     }
     s.base = (uint64_t)p->StartingOffset.QuadPart;
     s.len = (uint64_t)p->PartitionLength.QuadPart;
-    wprintf(L"\nDisk %d, partition %lu, %.1f GB, currently: %hs\nEVERYTHING ON IT WILL BE LOST.\n",
-            disk, number, s.len / 1e9, contents(&s));
+    drive_letters(disk, s.base, s.len, letters);
+    wprintf(L"\nDisk %d, partition %lu%ls, %.1f GB, currently: %hs\nNew file system: %ls\nEVERYTHING ON IT WILL BE LOST.\n",
+            disk, number, letters, s.len / 1e9, contents(&s), fs_names[type - 2]);
     if (!yes) {
         wprintf(L"Type FORMAT to continue: ");
         if (!fgetws(answer, 31, stdin)) {
@@ -156,16 +319,48 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     if (nlocks < 0) { nlocks = 0; wprintf(L"The partition is in use. Close programs using it.\n"); }
     else {
         s.write_allowed = 1;
-        dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
         wprintf(L"Formatting...\n");
-        rc = efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
-        wprintf(rc ? L"Format failed.\n" : L"Formatted.\n");
-        if (!rc) {
-            uint8_t uuid[16];
-            wchar_t name[33];
-            if (!broker_read_uuid(&s, uuid)) {
-                uuid_name(uuid, name);
-                if (set_writing(name, 1)) wprintf(L"Could not clear an earlier read-only setting.\n");
+        fflush(stdout);
+        if (type <= 4) {
+            dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
+            rc = wipe_signatures(&s) || efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
+            wprintf(rc ? L"Format failed.\n" : L"Formatted.\n");
+            if (!rc && !is_linux(p)) {
+                /* while still locked, so Windows does not offer to format what it cannot read */
+                int typed = !set_partition_type(disk, p, type);
+                if (!typed) {
+                    while (nlocks) CloseHandle(locks[--nlocks]);
+                    typed = !set_partition_type(disk, p, type);
+                }
+                if (!typed)
+                    wprintf(L"The partition type could not be changed, so ExtWindows will not show it yet.\n"
+                            L"In diskpart: select disk %d, select partition %lu, set id=%ls override\n",
+                            disk, number, p->PartitionStyle == PARTITION_STYLE_MBR
+                                              ? L"83" : L"0FC63DAF-8483-4772-8E79-3D69D8477DE4");
+            }
+            if (!rc) {
+                uint8_t uuid[16];
+                wchar_t name[33];
+                if (!broker_read_uuid(&s, uuid)) {
+                    uuid_name(uuid, name);
+                    if (set_writing(name, 1)) wprintf(L"Could not clear an earlier read-only setting.\n");
+                }
+            }
+        } else {
+            int tries;
+            /* The type goes first: if that fails, nothing has been lost. */
+            while (nlocks) CloseHandle(locks[--nlocks]);
+            if (set_partition_type(disk, p, type)) wprintf(L"The partition type could not be changed. Nothing was erased.\n");
+            else {
+                for (tries = 0; (nlocks = lock_volumes(disk, s.base, s.len, locks)) < 0 && tries < 10; tries++) Sleep(1000);
+                if (nlocks < 0 || wipe_signatures(&s)) wprintf(L"The old file system could not be removed.\n");
+                else {
+                    while (nlocks) CloseHandle(locks[--nlocks]);
+                    disk_ioctl(s.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &i);
+                    rc = windows_format(disk, p, type, wide) != 0;
+                }
+                if (nlocks < 0) nlocks = 0;
+                wprintf(rc ? L"Format failed. Run the same command again to retry.\n" : L"Formatted.\n");
             }
         }
     }
@@ -184,7 +379,7 @@ static int interactive_format(void)
     int disk, type, label_bytes;
     unsigned number;
     size_t fs_len, label_len;
-    wprintf(L"Select the partition to format. Only Linux-type partitions are eligible.\n\n");
+    wprintf(L"Select the partition to format. System and recovery partitions are protected.\n\n");
     list_partitions();
     wprintf(L"\nDisk number: ");
     if (wscanf(L"%d", &disk) != 1 || disk < 0 || disk > 31) return 1;
@@ -192,7 +387,7 @@ static int interactive_format(void)
     if (wscanf(L"%u", &number) != 1 || !number) return 1;
     /* Consume the newline left by wscanf so the filesystem can be read as a full line. */
     { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
-    wprintf(L"Filesystem (ext2, ext3, ext4) [ext4]: ");
+    wprintf(L"Filesystem (ext2, ext3, ext4, ntfs, exfat, fat32, fat) [ext4]: ");
     if (!fgetws(fs, sizeof fs / sizeof fs[0], stdin)) return 1;
     fs_len = wcscspn(fs, L"\r\n");
     if (fs[fs_len]) fs[fs_len] = 0;
@@ -203,10 +398,10 @@ static int interactive_format(void)
         return 1;
     }
     if (!fs[0]) wcscpy(fs, L"ext4");
-    type = !wcscmp(fs, L"ext2") ? 2 : !wcscmp(fs, L"ext3") ? 3 : !wcscmp(fs, L"ext4") ? 4 : 0;
+    type = parse_type(fs);
     if (!type) { wprintf(L"Unknown filesystem type.\n"); return 1; }
 
-    wprintf(L"Label (optional, max 16 UTF-8 bytes): ");
+    wprintf(L"Label (optional): ");
     if (!fgetws(label_w, sizeof label_w / sizeof label_w[0], stdin)) return 1;
     label_len = wcscspn(label_w, L"\r\n");
     if (label_w[label_len] != 0) {
@@ -222,8 +417,8 @@ static int interactive_format(void)
         return 1;
     }
     label_bytes = WideCharToMultiByte(CP_UTF8, 0, label_w, -1, label, sizeof label, NULL, NULL);
-    if (!label_bytes || label_bytes > 17) {
-        wprintf(L"Label must be at most 16 bytes when encoded as UTF-8.\n");
+    if (!label_bytes) {
+        wprintf(L"Label is too long.\n");
         return 1;
     }
     return do_format(disk, number, type, label, 0);
@@ -243,12 +438,12 @@ static int list_or_format(int argc, wchar_t **argv)
         if (*end || end == argv[2] || disk < 0 || disk > 31) return 1;
         number = wcstoul(argv[3], &end, 10);
         if (*end || !number) return 1;
-        type = !wcscmp(argv[4], L"ext2") ? 2 : !wcscmp(argv[4], L"ext3") ? 3 : !wcscmp(argv[4], L"ext4") ? 4 : 0;
+        type = parse_type(argv[4]);
         if (!type) return 1;
         if (endarg == 6) {
             int n = WideCharToMultiByte(CP_UTF8, 0, argv[5], -1, label, sizeof label, NULL, NULL);
-            if (!n || n > 17 || wcschr(argv[5], L'"') || wcschr(argv[5], L'\\')) {
-                wprintf(L"A label is at most 16 bytes, without quotes or backslashes.\n");
+            if (!n || wcschr(argv[5], L'"') || wcschr(argv[5], L'\\')) {
+                wprintf(L"A label is short, without quotes or backslashes.\n");
                 return 1;
             }
         }

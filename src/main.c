@@ -762,15 +762,24 @@ static void flush_cached(const volume *m)
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 
+/* Open folders, such as an Explorer window showing the drive, hold nothing unsaved and do
+   not stand in the way of unmounting. Open files do. Call with the volume entered. */
+static int files_open(const volume *m)
+{
+    const handle *h;
+    for (h = (const handle *)m->open_files; h; h = h->next) if (!h->isdir) return 1;
+    return 0;
+}
+
 static int unmount(volume *m, int force)
 {
     if (!m->used) return 0;
     ENTER(m);
     m->closing = 1;
-    if (!force && m->open_handles) {
+    if (!force && files_open(m)) {
         m->closing = 0;
         LEAVE(m);
-        logline(L"%ls: unmount refused because files or folders are still open", m->letter);
+        logline(L"%ls: unmount refused because files are still open", m->letter);
         return -1;
     }
     LEAVE(m);
@@ -783,7 +792,7 @@ static int unmount(volume *m, int force)
     if (efs_remote_sync(&m->worker))
         logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
     LEAVE(m);
-    if (force) {
+    {   /* the dispatcher is gone, so these will never be closed by Windows */
         handle *h = (handle *)m->open_files;
         while (h) {
             handle *next = h->next;
@@ -1305,6 +1314,7 @@ static DWORD WINAPI unmount_pipe_thread(LPVOID unused)
                                 size_t used = 0;
                                 ENTER(&mounts[i]);
                                 for (h = (handle *)mounts[i].open_files; h; h = h->next) {
+                                    if (h->isdir) continue;
                                     int n = _snwprintf(reply.paths + used, PIPE_PATH_CHARS - used, L"  %ls\r\n", h->name);
                                     if (n < 0 || (size_t)n >= PIPE_PATH_CHARS - used) {
                                         static const wchar_t more[] = L"  ... (list truncated)\r\n";
@@ -1377,7 +1387,7 @@ static int request_unmount(const wchar_t *drive, int force)
         wprintf(L"Cannot contact ExtWindows service (error %lu).\n", GetLastError()); return 1;
     }
     if (reply.result == 2) {
-        wprintf(L"Cannot unmount %ls; these files or folders still have open handles:\n%ls", drive, reply.paths[0] ? reply.paths : L"  (Windows did not report a path)\n");
+        wprintf(L"Cannot unmount %ls; these files are still open:\n%ls", drive, reply.paths[0] ? reply.paths : L"  (Windows did not report a path)\n");
         wprintf(L"Close the listed items (or the applications using them) and try again.\n");
         return 1;
     }
@@ -1878,7 +1888,7 @@ static int run(int argc, wchar_t **argv)
             L"https://github.com/winfsp/winfsp\n\n"
             L"  ExtWindows install [--current-user | --all-users] [--read-only]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
-            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4> [label] [-y]   (administrator)\n"
+            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]   (administrator)\n"
             L"  ExtWindows unmount <X:>\n"
             L"  ExtWindows allow-write <X:> | deny-write <X:>   (administrator)\n");
     return 1;
