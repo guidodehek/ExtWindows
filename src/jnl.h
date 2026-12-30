@@ -10,6 +10,8 @@ jnl *jnl_open(ext2_filsys fs, efs_dev *disk, const char **why);
 void jnl_free(jnl *j);
 int  jnl_dirty(const jnl *j);        /* the journal holds a transaction to replay */
 int  jnl_replay(jnl *j);             /* only for transactions written by this code */
+/* Records which blocks are in use; fresh ones can then skip the journal. */
+void jnl_snapshot(jnl *j);
 /* Notes what a block currently holds, so rewriting it unchanged costs no journal space. */
 void jnl_seed(jnl *j, uint64_t block);
 /* While attached, writes to this device are held in memory until jnl_commit. */

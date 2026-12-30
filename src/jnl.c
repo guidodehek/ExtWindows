@@ -1,7 +1,10 @@
-/* Physical block journal in JBD2 format. Every block written since the last commit, file
-   data included, goes to the journal first and to its real place afterwards, so a crash
-   leaves each change either fully applied or not at all. One transaction is outstanding at
-   a time and is written home before the next, so no revoke records are needed.
+/* Physical block journal in JBD2 format. A crash leaves each change either fully applied
+   or not at all. A block that was free at the last commit is referenced by nothing on disk,
+   so it is written straight to its real place, once, before the commit (the idea behind
+   Linux's data=ordered). Every other block written since the last commit, rewritten file
+   data included, goes to the journal first and to its real place afterwards. One
+   transaction is outstanding at a time and is written home before the next, so no revoke
+   records are needed.
    SPDX-License-Identifier: GPL-3.0-or-later */
 #include <stdlib.h>
 #include <string.h>
@@ -24,13 +27,15 @@
 #define MAX_PENDING 8192
 #define BATCH (1u << 20)        /* most bytes written by one device request */
 
-typedef struct { uint64_t block; uint8_t *data; } pend;
+typedef struct { uint64_t block; uint8_t *data; int fresh; } pend;   /* fresh: free at the last commit */
 
 struct jnl {
     efs_dev layer;              /* first member: the device callbacks cast back to jnl */
     efs_dev *disk;
     uint32_t bs, first, last, seq, start, incompat, seed;
     uint64_t blocks;            /* size of the file system */
+    ext2_filsys fs;
+    ext2fs_block_bitmap committed;      /* blocks in use as of the last commit; NULL: journal all */
     uint64_t *map;              /* journal block number -> file system block */
     uint8_t *sb;                /* journal superblock, one block */
     pend *p; size_t n, cap;
@@ -83,10 +88,12 @@ static uint8_t *batch_slot(batch *b, uint64_t block)
     return b->buf + b->n++ * b->j->bs;
 }
 
-static int by_block(const void *a, const void *b)
+/* journalled blocks before fresh ones, each in disk order */
+static int by_place(const void *a, const void *b)
 {
-    uint64_t x = ((const pend *)a)->block, y = ((const pend *)b)->block;
-    return x < y ? -1 : x > y;
+    const pend *x = a, *y = b;
+    if (x->fresh != y->fresh) return x->fresh - y->fresh;
+    return x->block < y->block ? -1 : x->block > y->block;
 }
 
 /* ---- the transaction in memory ---- */
@@ -132,6 +139,8 @@ static uint8_t *add(jnl *j, uint64_t block)
     }
     if (!(d = malloc(j->bs))) return NULL;
     j->p[j->n].block = block; j->p[j->n].data = d;
+    j->p[j->n].fresh = j->committed && block >= j->fs->super->s_first_data_block
+                       && !ext2fs_test_block_bitmap2(j->committed, block);
     j->index[slot_of(j, block)] = (uint32_t)j->n + 1;
     j->n++;
     return d;
@@ -143,6 +152,14 @@ static void clear(jnl *j)
     for (i = 0; i < j->n; i++) free(j->p[i].data);
     j->n = 0;
     if (j->index) memset(j->index, 0, j->index_size * sizeof *j->index);
+}
+
+/* Call only while the bitmaps in memory match the disk: nothing is waiting. */
+void jnl_snapshot(jnl *j)
+{
+    if (j->committed) ext2fs_free_block_bitmap(j->committed);
+    j->committed = NULL;
+    if (j->fs->block_map && ext2fs_copy_bitmap(j->fs->block_map, &j->committed)) j->committed = NULL;
 }
 
 static int layer_read(efs_dev *d, uint64_t off, void *buf, uint32_t len)
@@ -225,7 +242,7 @@ jnl *jnl_open(ext2_filsys fs, efs_dev *disk, const char **why)
     j->nseen = MIN_SEEN;
     while (j->nseen < (size_t)fs->group_desc_count * 8) j->nseen *= 2;
     if (!(j->seen = calloc(j->nseen, sizeof *j->seen))) { *why = "is too large to journal in memory"; free(j); return NULL; }
-    j->disk = disk; j->bs = fs->blocksize; j->blocks = ext2fs_blocks_count(es);
+    j->fs = fs; j->disk = disk; j->bs = fs->blocksize; j->blocks = ext2fs_blocks_count(es);
     j->layer.read = layer_read; j->layer.write = layer_write; j->layer.flush = layer_flush;
     *why = "has an unusable or unsupported journal";
     if (!es->s_journal_inum || es->s_journal_dev || ext2fs_read_inode(fs, es->s_journal_inum, &in)) goto fail;
@@ -274,6 +291,7 @@ void jnl_free(jnl *j)
 {
     if (!j) return;
     clear(j);
+    if (j->committed) ext2fs_free_block_bitmap(j->committed);
     free(j->p); free(j->index); free(j->map); free(j->sb); free(j->seen); free(j);
 }
 
@@ -305,7 +323,7 @@ int jnl_commit(jnl *j)
     static const uint8_t zero[4];
     uint8_t *desc = NULL, *slot;
     batch out = {j, NULL, 0, 0, BATCH / j->bs};
-    size_t i = 0, ts = tag_size(j), tail = csum(j) ? 4 : 0, per;
+    size_t i = 0, m = 0, ts = tag_size(j), tail = csum(j) ? 4 : 0, per;
     uint32_t pos = j->first, seq = j->seq;
     uint8_t seqbe[4];
     int rc = -1;
@@ -313,14 +331,25 @@ int jnl_commit(jnl *j)
     if (j->layer.write_failed) return -1;      /* a change is only partly held */
     if (!j->n) return 0;
     per = (j->bs - 12 - 16 - tail) / ts;
+    /* m blocks go through the journal; the fresh ones after them do not */
+    qsort(j->p, j->n, sizeof *j->p, by_place);
+    reindex(j);
+    while (m < j->n && !j->p[m].fresh) m++;
     /* too big for one transaction: nothing has been written, so simply refuse */
-    if (j->n > MAX_PENDING * 4u || j->n + (j->n + per - 1) / per + 1 > j->last - j->first) return -1;
+    if (j->n > MAX_PENDING * 4u || m + (m + per - 1) / per + 1 > j->last - j->first) return -1;
     if (!(desc = malloc(j->bs)) || !(out.buf = malloc(BATCH))) goto done;
     put32(seqbe, seq);
     if (j->start && write_sb(j, 0, seq)) goto done;
 
-    while (i < j->n) {
-        size_t k, count = j->n - i < per ? j->n - i : per, at = 12;
+    /* fresh blocks go home now; the barrier below makes them durable before the log is live */
+    for (i = m; i < j->n; i++) {
+        if (!(slot = batch_slot(&out, j->p[i].block))) goto done;
+        memcpy(slot, j->p[i].data, j->bs);
+    }
+    if (batch_flush(&out)) goto done;
+
+    for (i = 0; i < m;) {
+        size_t k, count = m - i < per ? m - i : per, at = 12;
         uint32_t desc_pos = pos++;
         memset(desc, 0, j->bs);
         header(desc, T_DESCRIPTOR, seq);
@@ -366,18 +395,17 @@ int jnl_commit(jnl *j)
     /* Home blocks in disk order, so that neighbours share a request. The one holding the
        file system superblock goes last and on its own: a superblock torn by a power cut
        cannot be opened to be replayed, so it is exposed as briefly as possible. */
-    qsort(j->p, j->n, sizeof *j->p, by_block);
-    reindex(j);
-    for (i = 0; i < j->n; i++) {
+    for (i = 0; i < m; i++) {
         if (j->p[i].block == 1024 / j->bs) continue;
         if (!(slot = batch_slot(&out, j->p[i].block))) goto done;
         memcpy(slot, j->p[i].data, j->bs);
     }
     if (batch_flush(&out)) goto done;
-    if ((slot = pending(j, 1024 / j->bs)) && wr(j, 1024 / j->bs, slot)) goto done;
+    if ((slot = pending(j, 1024 / j->bs)) && wr(j, 1024 / j->bs, slot)) goto done;   /* never fresh */
     if (barrier(j) || write_sb(j, 0, seq + 1)) goto done;       /* home before the log is reused */
     for (i = 0; i < j->n; i++) remember(j, j->p[i].block, j->p[i].data);
     clear(j);
+    jnl_snapshot(j);
     rc = 0;
 done:
     free(desc); free(out.buf);

@@ -240,6 +240,7 @@ static int start_writing(efs *v)
             if (!ext2fs_bg_flags_test(v->fs, g, EXT2_BG_INODE_UNINIT)) jnl_seed(v->jnl, ext2fs_inode_bitmap_loc(v->fs, g));
         }
         set_device(v, jnl_device(v->jnl));
+        jnl_snapshot(v->jnl);
     }
     v->writable = 1;
     return EFS_OK;

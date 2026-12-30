@@ -167,16 +167,19 @@ proceeding.**
 
 ## Journaling and data safety
 
-ext3 and ext4 use a journal to help keep filesystem metadata consistent after
-an unexpected shutdown. In the common `ordered` journaling mode, metadata is
-journaled, while file data is written to its normal location before the
-corresponding metadata is committed. Other journaling modes have different
-data guarantees.
+ext3 and ext4 use a journal to keep the filesystem consistent after an
+unexpected shutdown. ExtWindows writes blocks that were free before the change,
+such as the contents of a new file, straight to their normal location, as
+Linux's `ordered` mode does. It flushes them before committing the metadata that
+points to them. Everything else, including rewritten parts of existing files,
+goes through the journal first.
 
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written.
+partially written. Changes are committed about every 8 MiB of writing, when a
+program flushes a file, and when the drive is unmounted, so unmount the drive
+before unplugging it.
 
 A device must honour cache-flush requests for the strongest durability
 guarantees. Some USB storage devices do not reliably honour them.
