@@ -689,23 +689,71 @@ int efs_locked(efs *v, const efs_node *n)
     return (st.flags & IMMUTABLE_FLAGS) != 0;
 }
 
+/* where a file block is on disk; 0 for a hole or space that was never written */
+static int disk_block(efs *v, uint32_t ino, struct ext2_inode *in, uint64_t block, blk64_t *out)
+{
+    int flags = 0;
+    *out = 0;
+    if (ext2fs_bmap2(v->fs, ino, in, NULL, 0, block, &flags, out)) return -1;
+    if (flags & BMAP_RET_UNINIT) *out = 0;
+    return *out && *out >= ext2fs_blocks_count(v->fs->super) ? -1 : 0;
+}
+
+/* Reads neighbouring blocks with one request, up to 1 MiB, instead of one block at a
+   time: the larger part of what Linux gains from its read-ahead. */
+static int read_blocks(efs *v, uint32_t ino, struct ext2_inode *in, uint64_t off, char *buf,
+                       uint32_t len, uint32_t *done)
+{
+    uint32_t bs = v->fs->blocksize, max = (1u << 20) / bs;
+    char *part = NULL;
+    int r = EFS_IO;
+    while (len) {
+        uint64_t block = off / bs;
+        uint32_t skip = (uint32_t)(off % bs), count = 1, n;
+        blk64_t at, next;
+        if (disk_block(v, ino, in, block, &at)) goto out;
+        if (skip || len < bs) {         /* part of a block */
+            n = bs - skip < len ? bs - skip : len;
+            if (!at) memset(buf, 0, n);
+            else {
+                if (!part && !(part = malloc(bs))) goto out;
+                if (io_channel_read_blk64(v->fs->io, at, 1, part)) goto out;
+                memcpy(buf, part + skip, n);
+            }
+        } else {                        /* whole blocks: take the neighbours along */
+            while (count < max && count < len / bs) {
+                if (disk_block(v, ino, in, block + count, &next)) goto out;
+                if (at ? next != at + count : next != 0) break;
+                count++;
+            }
+            n = count * bs;
+            if (!at) memset(buf, 0, n);
+            else if (io_channel_read_blk64(v->fs->io, at, (int)count, buf)) goto out;
+        }
+        buf += n; off += n; len -= n; *done += n;
+    }
+    r = EFS_OK;
+out:
+    free(part);
+    return r;
+}
+
 int efs_read(efs *v, uint32_t ino, uint64_t off, void *buf, uint32_t len, uint32_t *done)
 {
     struct ext2_inode in;
     ext2_file_t f;
     __u64 pos;
     unsigned got;
+    size_t stored = 0;
     *done = 0;
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (in.i_flags & 0x800) return EFS_DENIED;
     if (off >= EXT2_I_SIZE(&in)) return EFS_OK;
     if (len > EXT2_I_SIZE(&in) - off) len = (uint32_t)(EXT2_I_SIZE(&in) - off);
-    /* libext2fs reads past its buffer if a file stored in the inode claims to be longer
-       than what is stored there */
-    if (in.i_flags & EXT4_INLINE_DATA_FL) {
-        size_t stored = 0;
-        if (ext2fs_inline_data_size(v->fs, ino, &stored) || EXT2_I_SIZE(&in) > stored) return EFS_IO;
-    }
+    if (!(in.i_flags & EXT4_INLINE_DATA_FL)) return read_blocks(v, ino, &in, off, buf, len, done);
+    /* a small file stored in the inode itself; libext2fs reads past its buffer if such a
+       file claims to be longer than what is stored there */
+    if (ext2fs_inline_data_size(v->fs, ino, &stored) || EXT2_I_SIZE(&in) > stored) return EFS_IO;
     if (ext2fs_file_open(v->fs, ino, 0, &f)) return EFS_IO;
     if (ext2fs_file_llseek(f, off, EXT2_SEEK_SET, &pos)) goto fail;
     while (len) {

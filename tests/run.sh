@@ -25,6 +25,26 @@ rm -f $W/k; truncate -s 40M $W/k; mke2fs -q -F -t ext4 -b 1024 -O ^has_journal $
 rm -f $W/k; truncate -s 2G $W/k; $W/t format $W/k 4 >/dev/null && clean $W/k && echo "PASS format 2 GiB" || { echo FAIL 2G; fail=1; }
 fi
 if [ "$1" != stress ]; then
+# reading in runs: scattered pieces, holes and never-written space
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/read_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/rt || exit 1
+mkdir $W/rd
+head -c 3000000 /dev/urandom > $W/rd/data
+for at in 0 5 6 40 700; do head -c 9000 /dev/urandom | dd of=$W/rd/holes bs=4096 seek=$at conv=notrunc 2>/dev/null; done
+truncate -s 3000000 $W/rd/holes
+head -c 2000000 /dev/zero > $W/rd/uninit
+for t in "ext4 -b 4096" "ext4 -b 1024" "ext3 -b 4096" "ext2 -b 1024"; do
+  rm -f $W/ri; truncate -s 100M $W/ri
+  mke2fs -q -F -t $t -d $W/rd $W/ri >/dev/null 2>&1
+  case $t in ext4*)   # the same zeros, as space that is allocated but was never written
+    debugfs -w -R "rm /uninit" $W/ri >/dev/null 2>&1
+    debugfs -w -R "write /dev/null uninit" $W/ri >/dev/null 2>&1
+    debugfs -w -R "fallocate /uninit 0 $((2000000 / ${t##* }))" $W/ri >/dev/null 2>&1
+    debugfs -w -R "sif /uninit size 2000000" $W/ri >/dev/null 2>&1 ;;
+  esac
+  if timeout 300 $W/rt $W/ri $W/rd >$W/log 2>&1; then echo "PASS scattered reads, $t"
+  else echo "FAIL scattered reads, $t"; head -8 $W/log; fail=1; fi
+done
 # space promised to grown files
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1
