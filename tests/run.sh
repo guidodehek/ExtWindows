@@ -45,6 +45,15 @@ for t in "ext4 -b 4096" "ext4 -b 1024" "ext3 -b 4096" "ext2 -b 1024"; do
   if timeout 300 $W/rt $W/ri $W/rd >$W/log 2>&1; then echo "PASS scattered reads, $t"
   else echo "FAIL scattered reads, $t"; head -8 $W/log; fail=1; fi
 done
+# formatting a disk that holds junk
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/format_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/ft || exit 1
+for t in 2 3 4; do
+  head -c 600M /dev/urandom > $W/fi
+  if timeout 600 $W/ft $W/fi $t >$W/log 2>&1 && clean $W/fi; then echo "PASS format over junk, ext$t"
+  else echo "FAIL format over junk, ext$t"; head -8 $W/log; head -15 $W/fsck; fail=1; fi
+done
+rm -f $W/fi
 # space promised to grown files
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1

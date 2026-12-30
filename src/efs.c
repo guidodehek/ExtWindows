@@ -11,15 +11,22 @@
 
 /* ---- libext2fs I/O manager over an efs_dev, with a small write-through cache ---- */
 
-#define SLOTS 512
-typedef struct { efs_dev *dev; unsigned long long tag[SLOTS]; unsigned char *data; int bs; } chan;
+/* Block cache: up to 32 MiB, each block with four places it may sit. With one place each,
+   two blocks used for every file could keep evicting each other. */
+#define SLOTS 8192
+#define WAYS 4
+typedef struct {
+    efs_dev *dev; unsigned char *data; int bs; unsigned slots;
+    unsigned long long tag[SLOTS], used[SLOTS], clock;
+} chan;
 
 static efs_dev *opening;    /* handed to io_open; callers serialise efs_open and efs_format */
 
 static void cache_reset(chan *c, int bs)
 {
     free(c->data);
-    c->data = malloc((size_t)bs * SLOTS);
+    c->slots = (32u << 20) / (unsigned)bs < SLOTS ? ((32u << 20) / (unsigned)bs) & ~(WAYS - 1u) : SLOTS;
+    c->data = malloc((size_t)bs * c->slots);
     c->bs = bs;
     memset(c->tag, 0xff, sizeof c->tag);
 }
@@ -63,18 +70,30 @@ static errcode_t io_set_blksize(io_channel io, int bs)
 /* count < 0 means -count bytes */
 static uint64_t io_bytes(io_channel io, int count) { return count < 0 ? (uint64_t)-count : (uint64_t)count * io->block_size; }
 
+/* where a block is cached, or, if it is not, the place that has gone longest unused */
+static unsigned cache_slot(const chan *c, unsigned long long block)
+{
+    unsigned first = (unsigned)(block % (c->slots / WAYS)) * WAYS, s, old = first;
+    for (s = first; s < first + WAYS; s++) {
+        if (c->tag[s] == block) return s;
+        if (c->tag[s] == ~0ULL || (c->tag[old] != ~0ULL && c->used[s] < c->used[old])) old = s;
+    }
+    return old;
+}
+
 static errcode_t io_read64(io_channel io, unsigned long long block, int count, void *buf)
 {
     chan *c = io->private_data;
     uint64_t n = io_bytes(io, count);
-    unsigned s = (unsigned)(block % SLOTS);
-    unsigned char *slot = c->data + (size_t)s * c->bs;
     if (count == 1) {
+        unsigned s = cache_slot(c, block);
+        unsigned char *slot = c->data + (size_t)s * c->bs;
         if (c->tag[s] != block) {
             c->tag[s] = ~0ULL;
             if (c->dev->read(c->dev, block * c->bs, slot, (uint32_t)c->bs)) return EXT2_ET_SHORT_READ;
             c->tag[s] = block;
         }
+        c->used[s] = ++c->clock;
         memcpy(buf, slot, (size_t)c->bs);
         return 0;
     }
@@ -90,8 +109,10 @@ static errcode_t io_write64(io_channel io, unsigned long long block, int count, 
 {
     chan *c = io->private_data;
     uint64_t n = io_bytes(io, count), off = block * c->bs, i;
-    for (i = 0; i < (n + c->bs - 1) / c->bs; i++)
-        if (c->tag[(block + i) % SLOTS] == block + i) c->tag[(block + i) % SLOTS] = ~0ULL;
+    for (i = 0; i < (n + c->bs - 1) / c->bs; i++) {
+        unsigned s = cache_slot(c, block + i);
+        if (c->tag[s] == block + i) c->tag[s] = ~0ULL;
+    }
     while (n) {
         uint32_t step = n > (1u << 20) ? 1u << 20 : (uint32_t)n;
         if (c->dev->write(c->dev, off, buf, step)) { c->dev->write_failed = 1; return EXT2_ET_SHORT_WRITE; }
@@ -1139,7 +1160,117 @@ static int new_uuid(void *out)
     return 0;
 }
 
+/* ---- gathering writes while formatting ----
+   libext2fs builds an ext2/3 journal one block at a time. Small writes are held here and
+   go out sorted, neighbours together. A format cut short leaves nothing usable either
+   way, so their order does not matter. */
+
+#define GATHER 8192     /* blocks of 4 KiB: 32 MiB */
+
+typedef struct { uint64_t block; uint32_t slot; } gathered;
+typedef struct {
+    efs_dev dev, *to;
+    uint8_t *data, *run;
+    gathered *g;
+    uint32_t index[GATHER * 2];     /* 0 is empty, otherwise entry of g + 1 */
+    size_t n;
+} gather;
+
+static size_t gather_find(const gather *w, uint64_t block)
+{
+    size_t h = (size_t)((block * 0x9E3779B97F4A7C15ULL) >> 32) % (GATHER * 2);
+    while (w->index[h] && w->g[w->index[h] - 1].block != block) h = (h + 1) % (GATHER * 2);
+    return h;
+}
+
+static int by_number(const void *a, const void *b)
+{
+    uint64_t x = ((const gathered *)a)->block, y = ((const gathered *)b)->block;
+    return x < y ? -1 : x > y;
+}
+
+static int gather_out(gather *w)
+{
+    size_t i, len = 0;
+    qsort(w->g, w->n, sizeof *w->g, by_number);
+    for (i = 0; i < w->n; i++) {
+        memcpy(w->run + len * 4096, w->data + (size_t)w->g[i].slot * 4096, 4096);
+        len++;
+        if (len == 256 || i + 1 == w->n || w->g[i + 1].block != w->g[i].block + 1) {
+            if (w->to->write(w->to, (w->g[i].block + 1 - len) * 4096, w->run, (uint32_t)len * 4096))
+                return -1;
+            len = 0;
+        }
+    }
+    w->n = 0;
+    memset(w->index, 0, sizeof w->index);
+    return 0;
+}
+
+/* writes out what is waiting if a request cannot be served beside it */
+static int gather_clear_of(gather *w, uint64_t off, uint32_t len)
+{
+    uint64_t b;
+    for (b = off / 4096; b <= (off + len - 1) / 4096; b++)
+        if (w->index[gather_find(w, b)]) return gather_out(w);
+    return 0;
+}
+
+static int gather_read(efs_dev *d, uint64_t off, void *buf, uint32_t len)
+{
+    gather *w = d->ctx;
+    if (len && off / 4096 == (off + len - 1) / 4096) {
+        uint32_t at = w->index[gather_find(w, off / 4096)];
+        if (at) { memcpy(buf, w->data + (size_t)w->g[at - 1].slot * 4096 + off % 4096, len); return 0; }
+    } else if (len && gather_clear_of(w, off, len)) return -1;
+    return w->to->read(w->to, off, buf, len);
+}
+
+static int gather_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
+{
+    gather *w = d->ctx;
+    size_t h;
+    if (len != 4096 || off % 4096) {
+        if (len && gather_clear_of(w, off, len)) return -1;
+        return w->to->write(w->to, off, buf, len);
+    }
+    h = gather_find(w, off / 4096);
+    if (!w->index[h]) {
+        if (w->n == GATHER) {
+            if (gather_out(w)) return -1;
+            h = gather_find(w, off / 4096);
+        }
+        w->g[w->n].block = off / 4096; w->g[w->n].slot = (uint32_t)w->n;
+        w->index[h] = (uint32_t)++w->n;
+    }
+    memcpy(w->data + (size_t)w->g[w->index[h] - 1].slot * 4096, buf, 4096);
+    return 0;
+}
+
+static int gather_flush(efs_dev *d)
+{
+    gather *w = d->ctx;
+    return gather_out(w) || (w->to->flush && w->to->flush(w->to)) ? -1 : 0;
+}
+
+static int make_filesystem(efs_dev *dev, uint64_t size, int type, const char *label);
+
 int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
+{
+    gather *w = calloc(1, sizeof *w);
+    int r = EFS_IO;
+    if (w && (w->data = malloc((size_t)GATHER * 4096)) && (w->run = malloc(1u << 20))
+        && (w->g = malloc(GATHER * sizeof *w->g))) {
+        w->to = dev;
+        w->dev.read = gather_read; w->dev.write = gather_write; w->dev.flush = gather_flush; w->dev.ctx = w;
+        r = make_filesystem(&w->dev, size, type, label);
+        if (!r && (gather_out(w) || (dev->flush && dev->flush(dev)))) r = EFS_IO;
+    }
+    if (w) { free(w->data); free(w->run); free(w->g); free(w); }
+    return r;
+}
+
+static int make_filesystem(efs_dev *dev, uint64_t size, int type, const char *label)
 {
     struct ext2_super_block p;
     ext2_filsys fs = NULL;
@@ -1186,6 +1317,10 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
     if ((r = ext2fs_allocate_tables(fs))) goto fail;
     format_stage("zeroing inode tables", &stage_time, 3, type >= 3 ? 6 : 5);
     for (g = 0; g < fs->group_desc_count; g++) {
+        /* As mke2fs's lazy_itable_init: ext4 marks the unused part of each inode table in
+           the group descriptor, so only the first group, which gets the first files, needs
+           zeros now. Linux zeroes the rest in the background after mounting. */
+        if (type == 4 && g && ext2fs_bg_flags_test(fs, g, EXT2_BG_INODE_UNINIT)) continue;
         if ((r = ext2fs_zero_blocks2(fs, ext2fs_inode_table_loc(fs, g), (int)fs->inode_blocks_per_group, NULL, NULL)))
             goto fail;
         ext2fs_bg_flags_set(fs, g, EXT2_BG_INODE_ZEROED);
