@@ -9,8 +9,8 @@ Mount ext2, ext3 and ext4 partitions in Windows Explorer as drive letters, using
 
 ## Requirements
 
-- 64-bit Windows 10 or 11
 - [WinFsp](https://winfsp.dev) installed before ExtWindows
+- 64-bit Windows 10 or 11
 
 The source archive does not include a prebuilt executable. Build
 `dist\\ExtWindows.exe` using the instructions in
