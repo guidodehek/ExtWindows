@@ -35,7 +35,7 @@
 
 enum { EW_CMD = 1, EW_RESULT, EW_IO_READ, EW_IO_WRITE, EW_IO_FLUSH, EW_IO_RESULT, EW_HELLO };
 enum {
-    EW_OPEN = 1, EW_SHUTDOWN, EW_SYNC, EW_SPACE, EW_GETATTR, EW_EPOCH,
+    EW_OPEN = 1, EW_SHUTDOWN, EW_SYNC, EW_SPACE, EW_GETATTR, EW_EPOCH, EW_RELEASE,
     EW_LOOKUP, EW_LOCKED, EW_READ, EW_WRITE, EW_TRUNCATE, EW_SET_MTIME,
     EW_CREATE, EW_CAN_REMOVE, EW_REMOVE, EW_RENAME, EW_DIR_PAGE,
     EW_SET_WRITE_FAILED
@@ -409,6 +409,13 @@ int efs_worker_main(const wchar_t *pipe_name)
             NEED(sizeof ino); memcpy(&ino, p, sizeof ino);
             rc = opened ? efs_getattr(&fs, ino, &st) : EFS_IO;
             if (!rc) EW_OUT(st);
+            break;
+        }
+        case EW_RELEASE: {
+            uint32_t ino;
+            NEED(sizeof ino); memcpy(&ino, p, sizeof ino);
+            if (!opened) { rc = EFS_IO; break; }
+            efs_release(&fs, ino); rc = EFS_OK;
             break;
         }
         case EW_EPOCH: {
@@ -857,6 +864,12 @@ int efs_remote_epoch(efs_remote *r, uint32_t ino, uint32_t *epoch)
 {
     BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_EPOCH, &ino, sizeof ino, &p, &n);
     if (rc == 0 && n == sizeof *epoch) memcpy(epoch, p, sizeof *epoch); else if (rc == 0) rc = -1;
+    if (p) EW_FREE_RESULT(p);
+    return rc;
+}
+int efs_remote_release(efs_remote *r, uint32_t ino)
+{
+    BYTE *p = NULL; DWORD n = 0; int rc = ew_remote_result(r, EW_RELEASE, &ino, sizeof ino, &p, &n);
     if (p) EW_FREE_RESULT(p);
     return rc;
 }

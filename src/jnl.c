@@ -26,6 +26,7 @@
 #define MIN_SEEN 65536
 #define MAX_PENDING 8192
 #define BATCH (1u << 20)        /* most bytes written by one device request */
+#define MAX_HELD (32u << 20)    /* most bytes held in memory between commits */
 
 typedef struct { uint64_t block; uint8_t *data; int fresh; } pend;   /* fresh: free at the last commit */
 
@@ -38,7 +39,7 @@ struct jnl {
     ext2fs_block_bitmap committed;      /* blocks in use as of the last commit; NULL: journal all */
     uint64_t *map;              /* journal block number -> file system block */
     uint8_t *sb;                /* journal superblock, one block */
-    pend *p; size_t n, cap;
+    pend *p; size_t n, cap, logged;       /* logged: how many of the n need the journal */
     uint32_t *index; size_t index_size;                 /* hash: block -> position + 1 */
     struct { uint64_t block, hash; } *seen; size_t nseen;   /* what is on disk, to skip no-op writes */
 };
@@ -142,6 +143,7 @@ static uint8_t *add(jnl *j, uint64_t block)
     j->p[j->n].fresh = j->committed && block >= j->fs->super->s_first_data_block
                        && !ext2fs_test_block_bitmap2(j->committed, block);
     j->index[slot_of(j, block)] = (uint32_t)j->n + 1;
+    j->logged += !j->p[j->n].fresh;
     j->n++;
     return d;
 }
@@ -150,7 +152,7 @@ static void clear(jnl *j)
 {
     size_t i;
     for (i = 0; i < j->n; i++) free(j->p[i].data);
-    j->n = 0;
+    j->n = j->logged = 0;
     if (j->index) memset(j->index, 0, j->index_size * sizeof *j->index);
 }
 
@@ -305,7 +307,15 @@ void jnl_seed(jnl *j, uint64_t block)
 int jnl_dirty(const jnl *j) { return j->start != 0; }
 efs_dev *jnl_device(jnl *j) { return &j->layer; }
 size_t jnl_pending(const jnl *j) { return j->n; }
-size_t jnl_limit(const jnl *j) { size_t n = (j->last - j->first) / 4; return n > 2048 ? 2048 : n; }
+static size_t jnl_limit(const jnl *j) { size_t n = (j->last - j->first) / 4; return n > 2048 ? 2048 : n; }
+
+/* Like Linux's large transactions: fresh blocks take no journal space, so many more of
+   them can gather before a commit and its four cache flushes. */
+int jnl_full(const jnl *j)
+{
+    size_t held = MAX_HELD / j->bs < MAX_PENDING ? MAX_HELD / j->bs : MAX_PENDING;
+    return j->logged >= jnl_limit(j) || j->n >= held;
+}
 size_t jnl_chunk(const jnl *j) { size_t n = (j->last - j->first) / 8; return n > 256 ? 256 : n; }
 
 /* ---- commit ---- */

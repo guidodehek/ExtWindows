@@ -25,6 +25,12 @@ rm -f $W/k; truncate -s 40M $W/k; mke2fs -q -F -t ext4 -b 1024 -O ^has_journal $
 rm -f $W/k; truncate -s 2G $W/k; $W/t format $W/k 4 >/dev/null && clean $W/k && echo "PASS format 2 GiB" || { echo FAIL 2G; fail=1; }
 fi
 if [ "$1" != stress ]; then
+# space promised to grown files
+gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
+  $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1
+rm -f $W/k; truncate -s 100M $W/k
+if timeout 300 $W/r $W/k >$W/log 2>&1 && clean $W/k; then echo "PASS space reservation"
+else echo "FAIL space reservation"; head -8 $W/log; head -15 $W/fsck; fail=1; fi
 # indexed directories and symlink rules
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/safety_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/s || exit 1

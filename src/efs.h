@@ -40,6 +40,9 @@ typedef struct efs {
     efs_dir dir[EFS_DIRS];
     uint64_t tick;
     uint32_t freed[65536];    /* bumped when an inode is freed, so old handles can tell */
+    struct efs_resv { uint32_t ino; uint64_t blocks; } *resv;   /* promised but not yet allocated */
+    size_t nresv, cresv;
+    uint64_t reserved;        /* sum of resv[].blocks */
 } efs;
 
 typedef struct {
@@ -72,6 +75,9 @@ int  efs_read(efs *v, uint32_t ino, uint64_t off, void *buf, uint32_t len, uint3
 int  efs_write(efs *v, uint32_t ino, uint64_t off, const void *buf, uint32_t len);
 int  efs_truncate(efs *v, uint32_t ino, uint64_t size);
 int  efs_set_mtime(efs *v, uint32_t ino, int64_t mtime);
+/* Growing a file reserves its space, because the data may arrive later (Windows caches
+   writes). This gives back what is left once the file has been closed. */
+void efs_release(efs *v, uint32_t ino);
 int  efs_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *out);
 int  efs_can_remove(efs *v, const efs_node *n);
 int  efs_remove(efs *v, const u16 *path, size_t len);

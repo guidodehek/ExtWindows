@@ -372,7 +372,10 @@ static UINT64 filetime(int64_t unix_time)
 
 #define VOL(fs) ((volume *)(fs)->UserContext)
 
-typedef struct open_handle { uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next; } handle;
+typedef struct open_handle {
+    uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next;
+    int has_mtime; int64_t mtime;      /* a time set explicitly, to survive late cached writes */
+} handle;
 #define PIPE_PATH_CHARS 2048
 typedef struct { DWORD result; wchar_t paths[PIPE_PATH_CHARS]; } pipe_reply;
 
@@ -559,6 +562,11 @@ static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
     ENTER(m);
     for (p = (handle **)&m->open_files; *p && *p != h; p = &(*p)->next) { }
     if (*p == h) { *p = h->next; InterlockedDecrement(&m->open_handles); }
+    {   /* last handle of this file: give back space it was promised and never used */
+        handle *other = (handle *)m->open_files;
+        while (other && other->ino != h->ino) other = other->next;
+        if (!other && !h->isdir && m->writable) (void)efs_remote_release(&m->worker, h->ino);
+    }
     LEAVE(m);
     free(h->name);
     free(h);
@@ -596,6 +604,18 @@ static NTSTATUS op_write(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, 
         }
         r = efs_remote_write(&m->worker, h->ino, off, buf, len);
     }
+    if (!r && len) {
+        /* Cached data reaches us after the program may have set the file's time, as
+           copying does. Put that time back; a direct write moves on from it. */
+        handle *o;
+        const handle *pinned = NULL;
+        for (o = (handle *)m->open_files; o; o = o->next) {
+            if (o->ino != h->ino) continue;
+            if (!constrained) o->has_mtime = 0;
+            else if (o->has_mtime) pinned = o;
+        }
+        if (pinned) r = efs_remote_set_mtime(&m->worker, h->ino, pinned->mtime);
+    }
     if (!r) { *done = len; r = info(m, h->ino, fi); }
     LEAVE(m);
     return status(r);
@@ -632,8 +652,13 @@ static NTSTATUS op_basic_info(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, UINT6
     (void)attr; (void)created; (void)accessed; (void)change;
     ENTER(m);
     if (stale(m, h)) r = EFS_DENIED;
-    else if (written && !h->locked)
-        r = efs_remote_set_mtime(&m->worker, h->ino, (int64_t)(written / 10000000u) - 11644473600LL);
+    else if (written && !h->locked) {
+        int64_t t = (int64_t)(written / 10000000u) - 11644473600LL;
+        handle *o;
+        r = efs_remote_set_mtime(&m->worker, h->ino, t);
+        if (!r) for (o = (handle *)m->open_files; o; o = o->next)
+            if (o->ino == h->ino) { o->has_mtime = 1; o->mtime = t; }
+    }
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -724,6 +749,19 @@ static FSP_FILE_SYSTEM_INTERFACE ops = {
     .Rename = op_rename, .GetSecurity = op_security, .ReadDirectory = op_read_dir,
 };
 
+/* Has Windows write out everything it still caches for this volume. */
+static void flush_cached(const volume *m)
+{
+    wchar_t path[8];
+    HANDLE h;
+    _snwprintf(path, 8, L"\\\\.\\%ls", m->letter);
+    path[7] = 0;
+    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE || !FlushFileBuffers(h))
+        logline(L"%ls: cached data could not be flushed (error %lu)", m->letter, GetLastError());
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
 static int unmount(volume *m, int force)
 {
     if (!m->used) return 0;
@@ -737,6 +775,7 @@ static int unmount(volume *m, int force)
     }
     LEAVE(m);
     logline(L"unmounting %ls", m->letter);
+    if (m->writable) flush_cached(m);      /* while Windows can still hand the data over */
     /* Stop and drain callbacks before the final sync so no late write can follow it. */
     p_FspFileSystemStopDispatcher(m->fsp);
     p_FspFileSystemDelete(m->fsp);
@@ -845,7 +884,12 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     p.SectorsPerAllocationUnit = 1;
     p.MaxComponentLength = 255;
     p.VolumeSerialNumber = serial;
-    p.FileInfoTimeout = 1000;
+    /* An endless timeout turns on Windows' own file cache: programs carry on while data is
+       written behind them. A closed file is flushed before the close completes. */
+    p.FileInfoTimeout = (UINT32)-1;
+    p.FlushAndPurgeOnCleanup = 1;
+    p.VolumeInfoTimeoutValid = 1;          /* free space must not be cached for ever */
+    p.VolumeInfoTimeout = 1000;
     p.CaseSensitiveSearch = 1;
     p.CasePreservedNames = 1;
     p.UnicodeOnDisk = 1;

@@ -18,6 +18,6 @@ void jnl_seed(jnl *j, uint64_t block);
 efs_dev *jnl_device(jnl *j);
 int  jnl_commit(jnl *j);             /* journal, then write home; 0 on success */
 size_t jnl_pending(const jnl *j);    /* blocks waiting */
-size_t jnl_limit(const jnl *j);      /* commit once this many are waiting */
+int  jnl_full(const jnl *j);         /* time to commit */
 size_t jnl_chunk(const jnl *j);      /* largest data write to add in one step */
 #endif

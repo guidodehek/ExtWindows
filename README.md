@@ -177,9 +177,10 @@ goes through the journal first.
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written. Changes are committed about every 8 MiB of writing, when a
-program flushes a file, and when the drive is unmounted, so unmount the drive
-before unplugging it.
+partially written. Windows caches writes to speed them up and writes a file out
+when it is closed. ExtWindows commits changes every few seconds, after at most
+32 MiB of writing, when a program flushes a file, and on unmount. Unmount the
+drive before unplugging it.
 
 A device must honour cache-flush requests for the strongest durability
 guarantees. Some USB storage devices do not reliably honour them.

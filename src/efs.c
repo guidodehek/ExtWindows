@@ -276,16 +276,66 @@ failed:
 /* commits between operations, never in the middle of one */
 static int done_with(efs *v, int rc)
 {
-    if (--v->busy == 0 && v->jnl && v->writable && jnl_pending(v->jnl) >= jnl_limit(v->jnl)) {
+    if (--v->busy == 0 && v->jnl && v->writable && jnl_full(v->jnl)) {
         int r = efs_sync(v);
         if (!rc) rc = r;
     }
     return rc;
 }
 
+/* ---- space promised to grown files, as Linux's delayed allocation reserves it ---- */
+
+static uint64_t reserved_for(const efs *v, uint32_t ino)
+{
+    size_t i;
+    for (i = 0; i < v->nresv; i++) if (v->resv[i].ino == ino) return v->resv[i].blocks;
+    return 0;
+}
+
+static void unreserve(efs *v, uint32_t ino, uint64_t blocks)
+{
+    size_t i;
+    for (i = 0; i < v->nresv; i++) {
+        if (v->resv[i].ino != ino) continue;
+        if (blocks > v->resv[i].blocks) blocks = v->resv[i].blocks;
+        v->resv[i].blocks -= blocks;
+        v->reserved -= blocks;
+        if (!v->resv[i].blocks) v->resv[i] = v->resv[--v->nresv];
+        return;
+    }
+}
+
+static int reserve(efs *v, uint32_t ino, uint64_t blocks)
+{
+    size_t i;
+    for (i = 0; i < v->nresv && v->resv[i].ino != ino; i++) { }
+    if (i == v->nresv) {
+        if (v->nresv == v->cresv) {
+            size_t cap = v->cresv ? v->cresv * 2 : 16;
+            void *p = realloc(v->resv, cap * sizeof *v->resv);
+            if (!p) return -1;
+            v->resv = p; v->cresv = cap;
+        }
+        v->resv[i].ino = ino; v->resv[i].blocks = 0; v->nresv++;
+    }
+    v->resv[i].blocks += blocks;
+    v->reserved += blocks;
+    return 0;
+}
+
+/* free blocks nobody has been promised */
+static uint64_t unpromised(const efs *v)
+{
+    uint64_t avail = ext2fs_free_blocks_count(v->fs->super);
+    return avail > v->reserved ? avail - v->reserved : 0;
+}
+
+void efs_release(efs *v, uint32_t ino) { unreserve(v, ino, ~0ULL); }
+
 void efs_close(efs *v)
 {
     int clean;
+    free(v->resv); v->resv = NULL; v->nresv = v->cresv = 0; v->reserved = 0;
     forget_dirs(v);
     if (!v->fs) return;
     clean = v->writable && !efs_sync(v) && !v->dev->write_failed;
@@ -310,7 +360,7 @@ void efs_close(efs *v)
 void efs_space(efs *v, uint64_t *total, uint64_t *avail)
 {
     *total = ext2fs_blocks_count(v->fs->super) * v->fs->blocksize;
-    *avail = ext2fs_free_blocks_count(v->fs->super) * v->fs->blocksize;
+    *avail = unpromised(v) * v->fs->blocksize;
 }
 
 /* ---- names ---- */
@@ -727,15 +777,18 @@ static int write_step(efs *v, uint32_t ino, uint64_t off, const void *buf, uint3
     __u64 pos;
     unsigned put;
     errcode_t r;
-    uint64_t end = off + len;
+    uint64_t end = off + len, before;
 
     if (!v->writable || v->dev->write_failed) return EFS_RDONLY;
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (!len) return EFS_OK;
     if (end < off) return EFS_NOSPACE;
     /* refuse early rather than fail half way through the allocation */
-    if (end > EXT2_I_SIZE(&in) && len / v->fs->blocksize + 16 > ext2fs_free_blocks_count(v->fs->super))
-        return EFS_NOSPACE;
+    {
+        uint64_t need = len / v->fs->blocksize + 16, own = reserved_for(v, ino);
+        if (end > EXT2_I_SIZE(&in) && need > own && need - own > unpromised(v)) return EFS_NOSPACE;
+        before = ext2fs_get_stat_i_blocks(v->fs, &in);
+    }
     changed(v);
     if ((r = ext2fs_file_open(v->fs, ino, EXT2_FILE_WRITE, &f))) return err(r);
     r = ext2fs_file_llseek(f, off, EXT2_SEEK_SET, &pos);
@@ -747,6 +800,10 @@ static int write_step(efs *v, uint32_t ino, uint64_t off, const void *buf, uint3
     if (!r && end > ext2fs_file_get_size(f)) r = ext2fs_file_set_size2(f, end);
     { errcode_t c = ext2fs_file_close(f); if (!r) r = c; }
     if (ext2fs_read_inode(v->fs, ino, &in)) return EFS_IO;
+    {   /* what was just allocated no longer needs to be held back */
+        uint64_t after = ext2fs_get_stat_i_blocks(v->fs, &in);
+        if (after > before) unreserve(v, ino, (after - before) / (v->fs->blocksize / 512));
+    }
     touch(&in);
     if (ext2fs_write_inode(v->fs, ino, &in) && !r) return EFS_IO;
     return err(r);
@@ -761,6 +818,13 @@ static int do_truncate(efs *v, uint32_t ino, uint64_t size)
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (size >= (1ULL << 32) * v->fs->blocksize) return EFS_NOSPACE;
     if (size == EXT2_I_SIZE(&in)) return EFS_OK;
+    {   /* grown files get their space promised now: a later write must not find the disk full */
+        uint64_t bs = v->fs->blocksize, was = (EXT2_I_SIZE(&in) + bs - 1) / bs, now = (size + bs - 1) / bs;
+        if (now > was) {
+            uint64_t need = now - was;
+            if (need + need / 256 + 64 > unpromised(v) || reserve(v, ino, need)) return EFS_NOSPACE;
+        } else unreserve(v, ino, was - now);
+    }
     changed(v);
     if ((r = ext2fs_file_open(v->fs, ino, EXT2_FILE_WRITE, &f))) return err(r);
     r = ext2fs_file_set_size2(f, size);
@@ -879,6 +943,7 @@ static int release(efs *v, uint32_t ino)
     if (ext2fs_inode_has_valid_blocks2(v->fs, &in) && ext2fs_punch(v->fs, ino, &in, NULL, 0, ~0ULL)) return EFS_IO;
     ext2fs_inode_alloc_stats2(v->fs, ino, -1, isdir);
     v->freed[ino & 0xFFFF]++;
+    efs_release(v, ino);
     return EFS_OK;
 }
 
