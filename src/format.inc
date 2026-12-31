@@ -326,12 +326,10 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             rc = wipe_signatures(&s) || efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
             wprintf(rc ? L"Format failed.\n" : L"Formatted.\n");
             if (!rc && !is_linux(p)) {
-                /* while still locked, so Windows does not offer to format what it cannot read */
-                int typed = !set_partition_type(disk, p, type);
-                if (!typed) {
-                    while (nlocks) CloseHandle(locks[--nlocks]);
-                    typed = !set_partition_type(disk, p, type);
-                }
+                /* Windows denies the change while the volume is locked. */
+                int typed;
+                while (nlocks) CloseHandle(locks[--nlocks]);
+                typed = !set_partition_type(disk, p, type);
                 if (!typed)
                     wprintf(L"The partition type could not be changed, so ExtWindows will not show it yet.\n"
                             L"In diskpart: select disk %d, select partition %lu, set id=%ls override\n",
