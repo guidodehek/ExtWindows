@@ -166,9 +166,9 @@ power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
 partially written. File data written by programs is not held back in Windows'
 write cache; files that are only read remain cached. ExtWindows commits pending
-changes about every 250 ms while a volume is dirty, after at
-most 32 MiB of journal data, when a program flushes a file, and on unmount. File closes do not force a
-transaction; metadata from many small files is grouped into the next commit. Copy progress can briefly get ahead
+changes about every five seconds while a volume is dirty, or sooner when the
+32 MiB journal limit is reached, when a program flushes a file, and on unmount.
+File closes do not force a transaction; metadata from many small files is grouped. Copy progress can briefly get ahead
 of physical device writes between commits, then pause while pending journal
 data is written. Unmount the drive before unplugging it.
 
