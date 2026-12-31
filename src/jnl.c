@@ -203,49 +203,13 @@ static int layer_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
         uint32_t skip = (uint32_t)(off % j->bs), take = j->bs - skip < len ? j->bs - skip : len;
         uint8_t *m = pending(j, b);
         if (b >= j->blocks) return -1;
-        if (m) {
-            memcpy(m + skip, in, take);
-        } else {
-            int fresh = j->committed && b >= j->fs->super->s_first_data_block
-                        && !ext2fs_test_block_bitmap2(j->committed, b);
-            /* Rewriting an unchanged block need not generate another device write. */
-            if (take == j->bs && j->seen[b % j->nseen].block == b + 1
-                && j->seen[b % j->nseen].hash == hash(in, j->bs)) goto next;
-
-            if (fresh && !skip && take == j->bs) {
-                /* Ordered-data rule: a block free at the last commit cannot be
-                   referenced by on-disk metadata yet. Write new file data directly,
-                   batching adjacent fresh blocks into one broker/device request. */
-                uint32_t count = 1, k;
-                while ((uint64_t)(count + 1) * j->bs <= len
-                       && b + count < j->blocks
-                       && !pending(j, b + count)
-                       && b + count >= j->fs->super->s_first_data_block
-                       && !ext2fs_test_block_bitmap2(j->committed, b + count)) count++;
-                if (j->disk->write(j->disk, off, in, count * j->bs)) return -1;
-                for (k = 0; k < count; k++)
-                    remember(j, b + k, in + (size_t)k * j->bs);
-                in += (size_t)count * j->bs;
-                off += (uint64_t)count * j->bs;
-                len -= count * j->bs;
-                continue;
-            }
-            if (fresh) {
-                /* A partial new block is also safe to write home immediately:
-                   it is still unreachable until its allocation metadata commits. */
-                uint8_t *tmp = (uint8_t *)malloc(j->bs);
-                if (!tmp) return -1;
-                if (rd(j, b, tmp)) { free(tmp); return -1; }
-                memcpy(tmp + skip, in, take);
-                if (wr(j, b, tmp)) { free(tmp); return -1; }
-                remember(j, b, tmp);
-                free(tmp);
-            } else {
-                if (!(m = add(j, b))) return -1;
-                if (take != j->bs && rd(j, b, m)) return -1;
-                memcpy(m + skip, in, take);
-            }
+        if (!m) {
+            /* rewriting what is already there (bitmaps, descriptors) need not be journalled */
+            if (take == j->bs && j->seen[b % j->nseen].block == b + 1 && j->seen[b % j->nseen].hash == hash(in, j->bs)) goto next;
+            if (!(m = add(j, b))) return -1;
+            if (take != j->bs && rd(j, b, m)) return -1;
         }
+        memcpy(m + skip, in, take);
 next:
         in += take; off += take; len -= take;
     }
