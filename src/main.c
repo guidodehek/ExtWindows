@@ -559,8 +559,11 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     int r;
     (void)attr; (void)sd; (void)alloc;
     ENTER(m);
-    r = m->closing ? EFS_DENIED : efs_remote_create(&m->worker, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
-    if (!r) m->needs_sync = 1;   /* creation can change directory and inode metadata */
+    if (m->closing) r = EFS_DENIED;
+    else {
+        m->needs_sync = 1;       /* creation can change directory and inode metadata */
+        r = efs_remote_create(&m->worker, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
+    }
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
     if (!r) { h->modified = 1; h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
@@ -579,8 +582,8 @@ static NTSTATUS op_overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, BOOLEA
     (void)attr; (void)replace; (void)alloc;
     ENTER(m);
     r = h->locked || stale(m, h) ? EFS_DENIED : EFS_OK;
-    if (!r) { m->needs_sync = 1; r = efs_remote_truncate(&m->worker, h->ino, 0); }
-    if (!r) { mark_inode_modified(m, h->ino); r = info(m, h->ino, fi); }
+    if (!r) { mark_inode_modified(m, h->ino); r = efs_remote_truncate(&m->worker, h->ino, 0); }
+    if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
 }
@@ -593,10 +596,10 @@ static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
     ENTER(m);
     if ((flags & FspCleanupDelete) && name) {
         int r;
-        m->needs_sync = 1;
+        if (h) mark_inode_modified(m, h->ino);
+        else m->needs_sync = 1;
         r = efs_remote_remove(&m->worker, (const u16 *)name, wcslen(name));
         if (r) logline(L"%ls: delete of %ls failed (%d)", m->letter, name, r);
-        else if (h) mark_inode_modified(m, h->ino);
     }
     LEAVE(m);
 }
@@ -654,11 +657,10 @@ static NTSTATUS op_write(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, 
             if (off >= st.size) len = 0;
             else if (len > st.size - off) len = (ULONG)(st.size - off);
         }
-        if (len) m->needs_sync = 1;   /* retain retry state even if a multi-chunk write fails part way */
+        if (len) mark_inode_modified(m, h->ino);   /* retain retry state if a multi-chunk write fails part way */
         r = efs_remote_write(&m->worker, h->ino, off, buf, len);
     }
     if (!r && len) {
-        mark_inode_modified(m, h->ino);
         /* Cached data reaches us after the program may have set the file's time, as
            copying does. Put that time back; a direct write moves on from it. */
         handle *o;
@@ -710,10 +712,9 @@ static NTSTATUS op_basic_info(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, UINT6
     else if (written && !h->locked) {
         int64_t t = (int64_t)(written / 10000000u) - 11644473600LL;
         handle *o;
-        m->needs_sync = 1;
+        mark_inode_modified(m, h->ino);
         r = efs_remote_set_mtime(&m->worker, h->ino, t);
         if (!r) {
-            mark_inode_modified(m, h->ino);
             for (o = (handle *)m->open_files; o; o = o->next)
                 if (o->ino == h->ino) { o->has_mtime = 1; o->mtime = t; }
         }
@@ -735,9 +736,8 @@ static NTSTATUS op_file_size(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT64 size, BOOLEA
     if (!r && (allocation ? size < st.size : size != st.size)) {
         if (h->locked) r = EFS_DENIED;
         else {
-            m->needs_sync = 1;
+            mark_inode_modified(m, h->ino);
             r = efs_remote_truncate(&m->worker, h->ino, size);
-            if (!r) mark_inode_modified(m, h->ino);
         }
     }
     if (!r) r = info(m, h->ino, fi);
