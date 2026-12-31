@@ -64,6 +64,14 @@ for t in ext2 ext3 ext4; do
   done
 done
 
+# the partition table written when Windows will not
+gcc -Wall -Werror tests/mbr_test.c -o $W/mbr || exit 1
+rm -f $W/pt; truncate -s 100M $W/pt
+if $W/mbr $W/pt make && sfdisk -d $W/pt 2>/dev/null | grep -q 'start= *2048, size= *202752, type=83' \
+   && $W/mbr $W/pt type 07 && sfdisk -d $W/pt 2>/dev/null | grep -q 'size= *202752, type=7'; then
+  echo "PASS partition table"
+else echo "FAIL partition table"; sfdisk -d $W/pt; fail=1; fi
+
 # space promised to grown files
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1

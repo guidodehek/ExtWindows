@@ -169,64 +169,141 @@ static int powershell(const wchar_t *script)
 #define SELECT L"$ErrorActionPreference='Stop'; $p = @(Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu); " \
                L"if ($p.Count -ne 1) { exit 2 }; "
 
-/* Changes the partition's type in the partition table itself. PowerShell's Set-Partition
-   answers "Not Supported" for some drives. The partition is found by where it starts, every
-   other entry goes back as it was read, and the table is read again to see that it took. */
-static int set_partition_type(HANDLE disk, const PARTITION_INFORMATION_EX *p, int type)
+
+static BYTE mbr_type(int type)
 {
-    static const GUID linux_data = {0x0fc63daf, 0x8483, 0x4772, {0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4}};
-    BYTE mbr = type <= 4 ? 0x83 : type == FS_FAT32 ? 0x0C : type == FS_FAT ? 0x0E : 0x07;
-    DRIVE_LAYOUT_INFORMATION_EX *l = layout(disk);
-    DWORD i, got, size;
-    int written = 0, rc = -1;
-    if (!l) return -1;
-    size = (DWORD)(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
-                   + l->PartitionCount * sizeof(PARTITION_INFORMATION_EX));
-    for (;;) {
-        for (i = 0; i < l->PartitionCount; i++) {
-            PARTITION_INFORMATION_EX *e = &l->PartitionEntry[i];
-            if (e->StartingOffset.QuadPart != p->StartingOffset.QuadPart
-                || e->PartitionLength.QuadPart != p->PartitionLength.QuadPart) continue;
-            if (l->PartitionStyle == PARTITION_STYLE_MBR) {
-                if (written) rc = e->Mbr.PartitionType == mbr ? 0 : -1;
-                e->Mbr.PartitionType = mbr;
-            } else if (l->PartitionStyle == PARTITION_STYLE_GPT) {
-                const GUID *want = type <= 4 ? &linux_data : &basic_data;
-                if (written) rc = IsEqualGUID(&e->Gpt.PartitionType, want) ? 0 : -1;
-                e->Gpt.PartitionType = *want;
-            } else continue;
-            e->RewritePartition = TRUE;
-            break;
-        }
-        if (written || i == l->PartitionCount) break;
-        if (!disk_ioctl(disk, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, l, size, NULL, 0, &got)) {
-            wprintf(L"Writing the partition table failed (error %lu).\n", GetLastError());
-            break;
-        }
-        disk_ioctl(disk, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got);
-        written = 1;
-        free(l);
-        if (!(l = layout(disk))) return -1;
-    }
-    free(l);
-    return rc;
+    return type <= 4 ? 0x83 : type == FS_FAT32 ? 0x0C : type == FS_FAT ? 0x0E : 0x07;
 }
 
-static int windows_format(int disk, const PARTITION_INFORMATION_EX *p, int type, const wchar_t *label)
+static int has_type(const PARTITION_INFORMATION_EX *p, int type)
 {
-    wchar_t script[1536];
+    if (p->PartitionStyle == PARTITION_STYLE_MBR) return p->Mbr.PartitionType == mbr_type(type);
+    return IsEqualGUID(&p->Gpt.PartitionType, type <= 4 ? &linux_data : &basic_data);
+}
+
+/* a drive formatted as a whole has no partition table: Windows then reports one
+   "partition" that starts at the very beginning */
+static int whole_disk(const PARTITION_INFORMATION_EX *p)
+{
+    return p->PartitionStyle == PARTITION_STYLE_MBR && !p->StartingOffset.QuadPart;
+}
+
+static int disk_sector0(const source *s, uint8_t *sector, int write)
+{
+    source d = *s;
+    d.base = 0;
+    d.len = s->disk_len;
+    return raw_io(&d, 0, sector, d.sector, write) || (write && !FlushFileBuffers(d.h)) ? -1 : 0;
+}
+
+/* nonzero if the partition table now says this */
+static int table_says(HANDLE disk, const PARTITION_INFORMATION_EX *p, int type)
+{
+    DRIVE_LAYOUT_INFORMATION_EX *l = layout(disk);
+    DWORD i;
+    int yes = 0;
+    for (i = 0; l && i < l->PartitionCount; i++)
+        if (l->PartitionEntry[i].StartingOffset.QuadPart == p->StartingOffset.QuadPart
+            && l->PartitionEntry[i].PartitionLength.QuadPart == p->PartitionLength.QuadPart)
+            yes = has_type(&l->PartitionEntry[i], type);
+    free(l);
+    return yes;
+}
+
+/* Changes the partition's type. Windows is asked first; if it will not (error 50 on some
+   drives), the one byte is changed in an MBR table directly. The partition is found by
+   where it starts and how long it is, and the table is read again to see that it took. */
+static int set_partition_type(const source *s, const PARTITION_INFORMATION_EX *p, int type)
+{
+    DRIVE_LAYOUT_INFORMATION_EX *l;
+    DWORD i, got, size;
+    uint8_t sector[4096];
+    if (has_type(p, type)) return 0;
+    if (!(l = layout(s->h))) return -1;
+    size = (DWORD)(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+                   + l->PartitionCount * sizeof(PARTITION_INFORMATION_EX));
+    for (i = 0; i < l->PartitionCount; i++) {
+        PARTITION_INFORMATION_EX *e = &l->PartitionEntry[i];
+        if (e->StartingOffset.QuadPart != p->StartingOffset.QuadPart
+            || e->PartitionLength.QuadPart != p->PartitionLength.QuadPart) continue;
+        if (e->PartitionStyle == PARTITION_STYLE_MBR) e->Mbr.PartitionType = mbr_type(type);
+        else e->Gpt.PartitionType = type <= 4 ? linux_data : basic_data;
+        e->RewritePartition = TRUE;
+        if (disk_ioctl(s->h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, l, size, NULL, 0, &got))
+            disk_ioctl(s->h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got);
+        break;
+    }
+    free(l);
+    if (table_says(s->h, p, type)) return 0;
+    if (p->PartitionStyle != PARTITION_STYLE_MBR || s->sector > sizeof sector || disk_sector0(s, sector, 0)
+        || mbr_set_type(sector, s->sector, (uint64_t)p->StartingOffset.QuadPart,
+                        (uint64_t)p->PartitionLength.QuadPart, mbr_type(type))
+        || disk_sector0(s, sector, 1)) return -1;
+    disk_ioctl(s->h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got);
+    return table_says(s->h, p, type) ? 0 : -1;
+}
+
+/* Gives a drive that was formatted as a whole a table with one Linux partition. */
+static int make_partition_table(const source *s, uint64_t *start, uint64_t *length)
+{
+    uint8_t sector[4096];
+    DWORD got;
+    uint32_t signature = GetTickCount() ^ (uint32_t)(s->disk_len >> 9) ^ 0x45787457u;
+    if (s->sector > sizeof sector
+        || mbr_make(sector, s->sector, s->disk_len, 0x83, signature, start, length)
+        || disk_sector0(s, sector, 1)) return -1;
+    {   /* and nothing of the old file system after it */
+        source d = *s;
+        uint64_t at;
+        uint8_t zero[4096] = {0};
+        d.base = 0;
+        d.len = s->disk_len;
+        for (at = s->sector; at < 65536 && at + s->sector <= d.len; at += s->sector)
+            if (raw_io(&d, at, zero, s->sector, 1)) return -1;
+    }
+    disk_ioctl(s->h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got);
+    return 0;
+}
+
+/* progress, in the same form as the ext formatter prints */
+static void stage(int step, int total, const wchar_t *what, DWORD *since)
+{
+    DWORD now = GetTickCount();
+    wprintf(L"[format] step %d/%d: %ls (previous stage: %lu s)\n", step, total, what, (now - *since) / 1000);
+    fflush(stdout);
+    *since = now;
+}
+
+/* letter is used for a drive without a partition table, otherwise the partition's place */
+static int windows_format(int disk, const PARTITION_INFORMATION_EX *p, int type, const wchar_t *label,
+                          wchar_t letter)
+{
+    wchar_t script[1536], target[512];
+    const wchar_t *how;
     if (!SetEnvironmentVariableW(L"EXTWINDOWS_LABEL", label[0] ? label : NULL)) label = L"";
+    how = label[0] ? L"-NewFileSystemLabel $env:EXTWINDOWS_LABEL" : L"";
+    if (letter) _snwprintf(target, 511, L"$ErrorActionPreference='Stop'; ");
+    else _snwprintf(target, 511, SELECT, disk, (unsigned long long)p->StartingOffset.QuadPart);
+    target[511] = 0;
     /* the new volume takes a moment to appear */
-    if (_snwprintf(script, 1535, L"Update-HostStorageCache; " SELECT
+    if (letter) {
+        if (_snwprintf(script, 1535, L"%lsFormat-Volume -DriveLetter %c -FileSystem %ls %ls -Force -Confirm:$false | Out-Null",
+                       target, letter, fs_names[type - 2], how) < 0) return -1;
+    } else if (_snwprintf(script, 1535, L"Update-HostStorageCache; %ls"
             L"for ($i = 0; ; $i++) { try { $p[0] | Format-Volume -FileSystem %ls %ls -Force -Confirm:$false | Out-Null; break } "
-            L"catch { if ($i -ge 9) { Write-Host $_; exit 1 }; Start-Sleep 1; Update-HostStorageCache } }; "
-            L"$q = Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu; "
-            L"if (-not $q.DriveLetter) { try { $q | Add-PartitionAccessPath -AssignDriveLetter } catch { } }",
-            disk, (unsigned long long)p->StartingOffset.QuadPart, fs_names[type - 2],
-            label[0] ? L"-NewFileSystemLabel $env:EXTWINDOWS_LABEL" : L"",
-            disk, (unsigned long long)p->StartingOffset.QuadPart) < 0) return -1;
+            L"catch { if ($i -ge 9) { Write-Host $_; exit 1 }; Start-Sleep 1; Update-HostStorageCache } }",
+            target, fs_names[type - 2], how) < 0) return -1;
     script[1535] = 0;
     return powershell(script);
+}
+
+static void assign_letter(int disk, const PARTITION_INFORMATION_EX *p)
+{
+    wchar_t script[512];
+    if (_snwprintf(script, 511, SELECT L"if (-not $p[0].DriveLetter) { try { $p[0] | Add-PartitionAccessPath -AssignDriveLetter } catch { } }",
+                   disk, (unsigned long long)p->StartingOffset.QuadPart) < 0) return;
+    script[511] = 0;
+    (void)powershell(script);
 }
 
 /* removes what would identify the old file system at either end of the partition */
@@ -271,7 +348,8 @@ static void list_partitions(void)
                 drive_letters(disk, s.base, s.len, letters);
                 wprintf(L"disk %d  partition %lu  %8.1f GB  %-22hs%-8ls%ls\n", disk, p->PartitionNumber,
                         s.len / 1e9, contents(&s), letters,
-                        protected_partition(disk, p) ? L"  [protected]" : L"  [can be formatted]");
+                        protected_partition(disk, p) ? L"  [protected]"
+                        : whole_disk(p) ? L"  [can be formatted, no partition table]" : L"  [can be formatted]");
             }
             free(l);
         }
@@ -304,7 +382,9 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     wchar_t answer[32] = {0}, wide[64] = {0}, letters[80];
     const char *why;
     DWORD i;
-    int nlocks = 0, was_running, rc = 1;
+    int nlocks = 0, was_running, rc = 1, whole;
+    PARTITION_INFORMATION_EX made;
+    DWORD since;
 
     s.h = open_disk(disk, 1, &s.sector, &s.disk_len);
     if (s.h == INVALID_HANDLE_VALUE || !(l = layout(s.h))) { wprintf(L"Cannot open disk %d.\n", disk); return 1; }
@@ -322,6 +402,12 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
     s.base = (uint64_t)p->StartingOffset.QuadPart;
     s.len = (uint64_t)p->PartitionLength.QuadPart;
     drive_letters(disk, s.base, s.len, letters);
+    whole = whole_disk(p);
+    if (whole) wprintf(L"\nDisk %d has no partition table: the file system fills the whole drive.\n%ls", disk,
+                       type <= 4 ? L"A table with one Linux partition will be created.\n" : L"");
+    else wprintf(L"\nDisk %d uses %ls; the partition starts at %llu MiB.\n", disk,
+                 p->PartitionStyle == PARTITION_STYLE_MBR ? L"MBR" : L"GPT", (unsigned long long)(s.base >> 20));
+    if (whole && type > 4 && !letters[0]) { wprintf(L"Give the drive a letter first.\n"); goto out; }
     wprintf(L"\nDisk %d, partition %lu%ls, %.1f GB, currently: %hs\nNew file system: %ls\nEVERYTHING ON IT WILL BE LOST.\n",
             disk, number, letters, s.len / 1e9, contents(&s), fs_names[type - 2]);
     if (!yes) {
@@ -348,6 +434,38 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
         s.write_allowed = 1;
         wprintf(L"Formatting...\n");
         fflush(stdout);
+        since = GetTickCount();
+        if (type <= 4 && whole) {
+            uint64_t start, length;
+            wprintf(L"Creating a partition table...\n");
+            /* lock_volumes holds the whole drive, so its first sector may be written */
+            if (make_partition_table(&s, &start, &length)) {
+                wprintf(L"The partition table could not be written.\n");
+                goto done;
+            }
+            while (nlocks) CloseHandle(locks[--nlocks]);
+            memset(&made, 0, sizeof made);
+            made.PartitionStyle = PARTITION_STYLE_MBR;
+            made.StartingOffset.QuadPart = (LONGLONG)start;
+            made.PartitionLength.QuadPart = (LONGLONG)length;
+            made.Mbr.PartitionType = 0x83;
+            p = &made;
+            number = 1;
+            s.base = start;
+            s.len = length;
+            disk_ioctl(s.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &i);
+            Sleep(2000);            /* Windows rereads the table */
+            /* hold whatever volume Windows made for the new partition */
+            {
+                int tries;
+                for (tries = 0; (nlocks = lock_volumes(disk, s.base, s.len, locks)) < 0 && tries < 10; tries++) Sleep(1000);
+            }
+            if (nlocks < 0 || !table_says(s.h, p, type)) {
+                if (nlocks < 0) nlocks = 0;
+                wprintf(L"Windows does not see the new partition. Unplug the drive, plug it in and format again.\n");
+                goto done;
+            }
+        }
         if (type <= 4) {
             dev.read = dev_read; dev.write = dev_write; dev.flush = dev_flush; dev.ctx = &s;
             rc = wipe_signatures(&s) || efs_format(&dev, s.len, type, label) || !FlushFileBuffers(s.h);
@@ -356,7 +474,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
                 /* Windows denies the change while the volume is locked. */
                 int typed;
                 while (nlocks) CloseHandle(locks[--nlocks]);
-                typed = !set_partition_type(s.h, p, type);
+                typed = !set_partition_type(&s, p, type);
                 if (!typed)
                     wprintf(L"The partition type could not be changed, so ExtWindows will not show it yet.\n"
                             L"In diskpart: select disk %d, select partition %lu, set id=%ls override\n",
@@ -373,22 +491,38 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             }
         } else {
             int tries;
-            /* The type goes first: if that fails, nothing has been lost. */
+            wchar_t letter = 0;
+            const wchar_t *c;
+            for (c = letters; whole && *c && !letter; c++) if (*c != L' ') letter = *c;
             while (nlocks) CloseHandle(locks[--nlocks]);
-            if (set_partition_type(s.h, p, type)) wprintf(L"The partition type could not be changed. Nothing was erased.\n");
-            else {
-                for (tries = 0; (nlocks = lock_volumes(disk, s.base, s.len, locks)) < 0 && tries < 10; tries++) Sleep(1000);
-                if (nlocks < 0 || wipe_signatures(&s)) wprintf(L"The old file system could not be removed.\n");
-                else {
-                    while (nlocks) CloseHandle(locks[--nlocks]);
-                    disk_ioctl(s.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &i);
-                    rc = windows_format(disk, p, type, wide) != 0;
-                }
-                if (nlocks < 0) nlocks = 0;
-                wprintf(rc ? L"Format failed. Run the same command again to retry.\n" : L"Formatted.\n");
+            stage(1, 4, L"setting the partition type", &since);
+            /* The type goes first: if that fails, nothing has been lost. Between Windows
+               types it hardly matters, so formatting goes on. */
+            if (!whole && set_partition_type(&s, p, type) && !is_windows_data(p)) {
+                wprintf(L"The partition type could not be changed. Nothing was erased.\n");
+                goto done;
             }
+            stage(2, 4, L"removing the old file system", &since);
+            if (!whole) {       /* a whole drive keeps its volume only while it holds something */
+                for (tries = 0; (nlocks = lock_volumes(disk, s.base, s.len, locks)) < 0 && tries < 10; tries++) Sleep(1000);
+                if (nlocks < 0 || wipe_signatures(&s)) {
+                    if (nlocks < 0) nlocks = 0;
+                    wprintf(L"The old file system could not be removed.\n");
+                    goto done;
+                }
+                while (nlocks) CloseHandle(locks[--nlocks]);
+                disk_ioctl(s.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &i);
+            }
+            stage(3, 4, L"creating the file system (Windows)", &since);
+            rc = windows_format(disk, p, type, wide, letter) != 0;
+            if (!rc) {
+                stage(4, 4, L"assigning a drive letter", &since);
+                if (!whole) assign_letter(disk, p);
+            }
+            wprintf(rc ? L"Format failed. Run the same command again to retry.\n" : L"Formatted.\n");
         }
     }
+done:
     while (nlocks) CloseHandle(locks[--nlocks]);
     if (was_running) service_control(1);
 out:

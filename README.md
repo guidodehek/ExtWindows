@@ -133,8 +133,12 @@ You can format a Windows data partition (NTFS, exFAT, FAT) as ext, and an ext
 partition as NTFS, exFAT or FAT. The partition type is changed to match. NTFS,
 exFAT and FAT are created by Windows itself. FAT32 is limited to 32 GB and FAT
 to 4 GB. System, boot, recovery, reserved and hidden partitions are refused, as
-is the partition Windows runs from. A whole disk without a partition table is
-not supported.
+is the partition Windows runs from.
+
+A drive formatted as a whole, without a partition table, can also be formatted.
+For ext2/3/4 an MBR table with one partition is created first; such a table
+covers at most 2 TiB with 512-byte sectors. NTFS, exFAT and FAT are written over
+the whole drive, which then needs a drive letter beforehand.
 
 You can also open the interactive formatter using **Format...** in a drive's
 context menu. It opens an elevated partition selector.

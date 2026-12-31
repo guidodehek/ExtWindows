@@ -26,6 +26,7 @@
 #include "name_check.h"
 #include "path_list.h"
 #include "ext_version.h"
+#include "mbr.h"
 
 #define EXTWINDOWS_VERSION "0.5.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
