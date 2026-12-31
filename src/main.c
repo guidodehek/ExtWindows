@@ -40,13 +40,12 @@
 #define PIPE_REQUEST_TIMEOUT_MS 2000
 #define MAX_PARTS 64
 /* Bound the time acknowledged writes can wait in the filesystem journal. */
-#define JOURNAL_SYNC_INTERVAL_MS 250u
+#define JOURNAL_SYNC_INTERVAL_MS 5000u
 
 /* ---- WinFsp, loaded from its install directory (never from the search path) ---- */
 
 #define API_LIST(X) X(FspFileSystemCreate) X(FspFileSystemSetMountPoint) X(FspFileSystemStartDispatcher) \
-    X(FspFileSystemStopDispatcher) X(FspFileSystemDelete) X(FspFileSystemAddDirInfo) \
-    X(FspFileSystemGetOperationContext)
+    X(FspFileSystemStopDispatcher) X(FspFileSystemDelete) X(FspFileSystemAddDirInfo)
 #define DECL(n) static __typeof__(n) *p_##n;
 API_LIST(DECL)
 
@@ -519,15 +518,6 @@ static NTSTATUS op_security_by_name(FSP_FILE_SYSTEM *fs, PWSTR name, PUINT32 att
     return copy_security(m, sd, size);
 }
 
-/* Data a program writes is not held back in Windows' cache: otherwise a copy to a slow drive
-   looks finished long before it is, and then hangs while the file is closed. What is only
-   read stays cached. */
-static void write_uncached(UINT32 access)
-{
-    if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
-        p_FspFileSystemGetOperationContext()->Response->Rsp.Create.Opened.DisableCache = 1;
-}
-
 static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 access,
                         PVOID *ctx, FSP_FSCTL_FILE_INFO *fi)
 {
@@ -535,7 +525,7 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     efs_node n;
     handle *h = NULL;
     int r;
-    (void)options;
+    (void)options; (void)access;
     ENTER(m);
     r = m->closing ? EFS_DENIED : lookup(m, name, &n);
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
@@ -543,7 +533,6 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
-    write_uncached(access);
     return STATUS_SUCCESS;
 }
 
@@ -554,7 +543,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     efs_node n;
     handle *h = NULL;
     int r;
-    (void)attr; (void)sd; (void)alloc;
+    (void)access; (void)attr; (void)sd; (void)alloc;
     ENTER(m);
     if (m->closing) r = EFS_DENIED;
     else {
@@ -566,7 +555,6 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
-    write_uncached(access);
     return STATUS_SUCCESS;
 }
 
@@ -955,8 +943,7 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     p.SectorsPerAllocationUnit = 1;
     p.MaxComponentLength = 255;
     p.VolumeSerialNumber = serial;
-    /* An endless timeout turns on Windows' own file cache, used for reading (see
-       write_uncached). A closed file is flushed before the close completes. */
+    /* An endless timeout enables Windows' file cache. A closed file is flushed before the close completes. */
     p.FileInfoTimeout = (UINT32)-1;
     p.FlushAndPurgeOnCleanup = 1;
     p.VolumeInfoTimeoutValid = 1;          /* free space must not be cached for ever */
@@ -1588,8 +1575,7 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv)
     EnterCriticalSection(&mounts_guard); rescan(); LeaveCriticalSection(&mounts_guard);
     wait[0] = stop_event; wait[1] = suspend_event; wait[2] = rescan_event;
     for (;;) {
-        /* Commit dirty journal state at short intervals so write completion
-           cannot run far ahead of physical device activity. */
+        /* Batch journal commits to avoid frequent device flushes during sustained writes. */
         DWORD r = WaitForMultipleObjects(3, wait, FALSE, JOURNAL_SYNC_INTERVAL_MS);
         if (r == WAIT_TIMEOUT) { EnterCriticalSection(&mounts_guard); sync_all(); LeaveCriticalSection(&mounts_guard); continue; }
         if (r == WAIT_OBJECT_0 + 1) {
