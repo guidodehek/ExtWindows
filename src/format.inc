@@ -341,7 +341,7 @@ static wchar_t ext_letter(source *s)
         wchar_t root[] = L"A:\\", fsname[16] = {0};
         root[0] = (wchar_t)(L'A' + i);
         if ((drives >> i & 1) && GetVolumeInformationW(root, NULL, 0, &serial, NULL, NULL, fsname, 16)
-            && serial == want && !wcscmp(fsname, L"ext4")) return root[0];
+            && serial == want && !wcsncmp(fsname, L"ext", 3)) return root[0];
     }
     return 0;
 }

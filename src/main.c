@@ -909,7 +909,13 @@ static int mount(const source *src, int disk, const wchar_t *wanted, int write)
     p.ReadOnlyVolume = !m->writable;
     p.PostCleanupWhenModifiedOnly = 1;
     p.UmFileContextIsUserContext2 = 1;     /* op_open allocates per handle */
-    wcscpy(p.FileSystemName, L"ext4");
+    {   /* what Explorer shows under Properties */
+        uint8_t sb[1024];
+        const char *version = raw_io(&m->src, 1024, sb, sizeof sb, 0) ? "ext" : ext_version(sb);
+        int k;
+        for (k = 0; k < 15 && version[k]; k++) p.FileSystemName[k] = (WCHAR)version[k];
+        p.FileSystemName[k] = 0;
+    }
 
     InitializeCriticalSection(&m->lock);
     volume_lock_initialized = 1;
