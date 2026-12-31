@@ -164,8 +164,9 @@ goes through the journal first.
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written. Windows caches writes to speed them up and writes a file out
-when it is closed. ExtWindows commits changes every few seconds, after at most
+partially written. File data is not held back in Windows' write cache, as with
+USB sticks formatted for Windows: copy progress follows what is really written.
+Files that are only read are cached. ExtWindows commits changes every few seconds, after at most
 32 MiB of writing, when a program flushes a file, and on unmount. Unmount the
 drive before unplugging it.
 
