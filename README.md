@@ -164,8 +164,9 @@ goes through the journal first.
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written. File data is not held back in Windows' write cache. ExtWindows
-commits pending changes about every 250 ms while a volume is dirty, after at
+partially written. File data written by programs is not held back in Windows'
+write cache; files that are only read remain cached. ExtWindows commits pending
+changes about every 250 ms while a volume is dirty, after at
 most 32 MiB of journal data, when a program flushes a file, when the last handle
 to a modified file closes, and on unmount. Copy progress can briefly get ahead
 of physical device writes between commits, then pause while pending journal
