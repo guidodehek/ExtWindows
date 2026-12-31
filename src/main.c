@@ -381,16 +381,13 @@ static UINT64 filetime(int64_t unix_time)
 typedef struct open_handle {
     uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next;
     int has_mtime; int64_t mtime;      /* a time set explicitly, to survive late cached writes */
-    int modified;                       /* this inode has uncommitted changes */
 } handle;
 
 /* Called under the volume lock after (or immediately before) a filesystem mutation. */
 static void mark_inode_modified(volume *m, uint32_t ino)
 {
-    handle *h;
+    (void)ino;
     m->needs_sync = 1;
-    for (h = (handle *)m->open_files; h; h = h->next)
-        if (h->ino == ino) h->modified = 1;
 }
 
 /* Called with the volume lock held. Failed commits stay pending for a later retry. */
@@ -565,7 +562,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
         r = efs_remote_create(&m->worker, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
     }
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) { h->modified = 1; h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
+    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
@@ -615,16 +612,11 @@ static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
     {   /* last handle of this file: give back space it was promised and never used */
         handle *other = (handle *)m->open_files;
         while (other && other->ino != h->ino) other = other->next;
-        if (other) {
-            /* A handle may have been opened after the file was modified. Carry
-               the pending-commit marker forward until the final handle closes. */
-            if (h->modified) other->modified = 1;
-        } else {
-            if (!h->isdir && m->writable) (void)efs_remote_release(&m->worker, h->ino);
-            /* Explorer advances the copy before it closes the handle. Do not let
-               the last close of a changed file complete with journal data in RAM. */
-            if (h->modified && m->writable) (void)sync_pending(m);
-        }
+        if (!other && !h->isdir && m->writable)
+            (void)efs_remote_release(&m->worker, h->ino);
+        /* Do not commit here: Explorer closes every file after copying it.
+           The service batches metadata commits on its timer and on explicit flush,
+           avoiding one expensive journal transaction per small file. */
     }
     LEAVE(m);
     free(h->name);
