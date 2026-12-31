@@ -14,7 +14,7 @@ static const char *contents(source *s)
     if (!memcmp(b, "LUKS\xba\xbe", 6)) return "LUKS (encrypted Linux)";
     if (!memcmp(b + 512, "LABELONE", 8)) return "LVM";
     if (!memcmp(b + 4086, "SWAPSPACE2", 10)) return "Linux swap";
-    if (ext_probe(b + 1024)) return "ext2/3/4";
+    if (ext_probe(b + 1024)) return ext_version(b + 1024);
     return "nothing recognised";
 }
 

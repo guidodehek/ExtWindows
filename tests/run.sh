@@ -54,6 +54,16 @@ for t in 2 3 4; do
   else echo "FAIL format over junk, ext$t"; head -8 $W/log; head -15 $W/fsck; fail=1; fi
 done
 rm -f $W/fi
+# naming the ext version in "list"
+gcc -Wall -Werror tests/version_test.c -o $W/ver || exit 1
+for t in ext2 ext3 ext4; do
+  for b in 1024 4096; do
+    rm -f $W/vi; truncate -s 64M $W/vi; mke2fs -q -F -t $t -b $b $W/vi >/dev/null 2>&1
+    got=$($W/ver $W/vi)
+    if [ "$got" = $t ]; then echo "PASS named $t, $b byte blocks"; else echo "FAIL $t named $got"; fail=1; fi
+  done
+done
+
 # space promised to grown files
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1
