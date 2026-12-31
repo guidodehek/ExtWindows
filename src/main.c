@@ -615,7 +615,11 @@ static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
     {   /* last handle of this file: give back space it was promised and never used */
         handle *other = (handle *)m->open_files;
         while (other && other->ino != h->ino) other = other->next;
-        if (!other) {
+        if (other) {
+            /* A handle may have been opened after the file was modified. Carry
+               the pending-commit marker forward until the final handle closes. */
+            if (h->modified) other->modified = 1;
+        } else {
             if (!h->isdir && m->writable) (void)efs_remote_release(&m->worker, h->ino);
             /* Explorer advances the copy before it closes the handle. Do not let
                the last close of a changed file complete with journal data in RAM. */
