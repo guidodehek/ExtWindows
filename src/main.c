@@ -39,13 +39,15 @@
 #define PIPE_CLIENT_ACCESS ((FILE_GENERIC_READ | FILE_GENERIC_WRITE) & ~FILE_CREATE_PIPE_INSTANCE)
 #define PIPE_REQUEST_TIMEOUT_MS 2000
 #define MAX_PARTS 64
+
 /* Bound the time acknowledged writes can wait in the filesystem journal. */
 #define JOURNAL_SYNC_INTERVAL_MS 5000u
 
 /* ---- WinFsp, loaded from its install directory (never from the search path) ---- */
 
 #define API_LIST(X) X(FspFileSystemCreate) X(FspFileSystemSetMountPoint) X(FspFileSystemStartDispatcher) \
-    X(FspFileSystemStopDispatcher) X(FspFileSystemDelete) X(FspFileSystemAddDirInfo)
+    X(FspFileSystemStopDispatcher) X(FspFileSystemDelete) X(FspFileSystemAddDirInfo) \
+    X(FspFileSystemGetOperationContext)
 #define DECL(n) static __typeof__(n) *p_##n;
 API_LIST(DECL)
 
@@ -434,6 +436,15 @@ static int info_from_stat(uint32_t ino, const efs_stat *st, FSP_FSCTL_FILE_INFO 
     return EFS_OK;
 }
 
+/* Data a program writes is not held back in Windows' cache: otherwise a copy to a slow drive
+   looks finished long before it is, and then hangs while the file is closed. What is only
+   read stays cached. */
+static void write_uncached(UINT32 access)
+{
+    if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
+        p_FspFileSystemGetOperationContext()->Response->Rsp.Create.Opened.DisableCache = 1;
+}
+
 static int info(volume *m, uint32_t ino, FSP_FSCTL_FILE_INFO *fi)
 {
     efs_stat st;
@@ -525,7 +536,7 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     efs_node n;
     handle *h = NULL;
     int r;
-    (void)options; (void)access;
+    (void)options;
     ENTER(m);
     r = m->closing ? EFS_DENIED : lookup(m, name, &n);
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
@@ -533,6 +544,7 @@ static NTSTATUS op_open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
+    write_uncached(access);
     return STATUS_SUCCESS;
 }
 
@@ -543,7 +555,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     efs_node n;
     handle *h = NULL;
     int r;
-    (void)access; (void)attr; (void)sd; (void)alloc;
+    (void)attr; (void)sd; (void)alloc;
     ENTER(m);
     if (m->closing) r = EFS_DENIED;
     else {
@@ -555,6 +567,7 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
+    write_uncached(access);
     return STATUS_SUCCESS;
 }
 
