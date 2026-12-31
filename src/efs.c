@@ -11,15 +11,22 @@
 
 /* ---- libext2fs I/O manager over an efs_dev, with a small write-through cache ---- */
 
-#define SLOTS 512
-typedef struct { efs_dev *dev; unsigned long long tag[SLOTS]; unsigned char *data; int bs; } chan;
+/* Block cache: up to 32 MiB, each block with four places it may sit. With one place each,
+   two blocks used for every file could keep evicting each other. */
+#define SLOTS 8192
+#define WAYS 4
+typedef struct {
+    efs_dev *dev; unsigned char *data; int bs; unsigned slots;
+    unsigned long long tag[SLOTS], used[SLOTS], clock;
+} chan;
 
 static efs_dev *opening;    /* handed to io_open; callers serialise efs_open and efs_format */
 
 static void cache_reset(chan *c, int bs)
 {
     free(c->data);
-    c->data = malloc((size_t)bs * SLOTS);
+    c->slots = (32u << 20) / (unsigned)bs < SLOTS ? ((32u << 20) / (unsigned)bs) & ~(WAYS - 1u) : SLOTS;
+    c->data = malloc((size_t)bs * c->slots);
     c->bs = bs;
     memset(c->tag, 0xff, sizeof c->tag);
 }
@@ -63,18 +70,30 @@ static errcode_t io_set_blksize(io_channel io, int bs)
 /* count < 0 means -count bytes */
 static uint64_t io_bytes(io_channel io, int count) { return count < 0 ? (uint64_t)-count : (uint64_t)count * io->block_size; }
 
+/* where a block is cached, or, if it is not, the place that has gone longest unused */
+static unsigned cache_slot(const chan *c, unsigned long long block)
+{
+    unsigned first = (unsigned)(block % (c->slots / WAYS)) * WAYS, s, old = first;
+    for (s = first; s < first + WAYS; s++) {
+        if (c->tag[s] == block) return s;
+        if (c->tag[s] == ~0ULL || (c->tag[old] != ~0ULL && c->used[s] < c->used[old])) old = s;
+    }
+    return old;
+}
+
 static errcode_t io_read64(io_channel io, unsigned long long block, int count, void *buf)
 {
     chan *c = io->private_data;
     uint64_t n = io_bytes(io, count);
-    unsigned s = (unsigned)(block % SLOTS);
-    unsigned char *slot = c->data + (size_t)s * c->bs;
     if (count == 1) {
+        unsigned s = cache_slot(c, block);
+        unsigned char *slot = c->data + (size_t)s * c->bs;
         if (c->tag[s] != block) {
             c->tag[s] = ~0ULL;
             if (c->dev->read(c->dev, block * c->bs, slot, (uint32_t)c->bs)) return EXT2_ET_SHORT_READ;
             c->tag[s] = block;
         }
+        c->used[s] = ++c->clock;
         memcpy(buf, slot, (size_t)c->bs);
         return 0;
     }
@@ -90,8 +109,10 @@ static errcode_t io_write64(io_channel io, unsigned long long block, int count, 
 {
     chan *c = io->private_data;
     uint64_t n = io_bytes(io, count), off = block * c->bs, i;
-    for (i = 0; i < (n + c->bs - 1) / c->bs; i++)
-        if (c->tag[(block + i) % SLOTS] == block + i) c->tag[(block + i) % SLOTS] = ~0ULL;
+    for (i = 0; i < (n + c->bs - 1) / c->bs; i++) {
+        unsigned s = cache_slot(c, block + i);
+        if (c->tag[s] == block + i) c->tag[s] = ~0ULL;
+    }
     while (n) {
         uint32_t step = n > (1u << 20) ? 1u << 20 : (uint32_t)n;
         if (c->dev->write(c->dev, off, buf, step)) { c->dev->write_failed = 1; return EXT2_ET_SHORT_WRITE; }
@@ -146,6 +167,18 @@ static int ours(const struct ext2_super_block *sb)
     return !memcmp(sb->s_last_mounted, m, sizeof sb->s_last_mounted);
 }
 
+/* libext2fs accepts geometry that no tool creates and then copies the bitmaps past the end
+   of its buffers (found by fuzzing: a wrong first data block). Refuse such volumes before
+   any bitmap is read; these are the rules e2fsck enforces. */
+static int sane_geometry(ext2_filsys fs)
+{
+    const struct ext2_super_block *sb = fs->super;
+    uint32_t bits = fs->blocksize * 8, first = fs->blocksize == 1024 && !(sb->s_feature_ro_compat & 0x200) ? 1 : 0;
+    return sb->s_first_data_block == first
+        && sb->s_clusters_per_group && !(sb->s_clusters_per_group % 8) && sb->s_clusters_per_group <= bits
+        && sb->s_inodes_per_group && !(sb->s_inodes_per_group % 8) && sb->s_inodes_per_group <= bits;
+}
+
 int efs_open(efs *v, efs_dev *dev, int want_write)
 {
     errcode_t r;
@@ -156,6 +189,11 @@ int efs_open(efs *v, efs_dev *dev, int want_write)
     opening = NULL;
     if (r && want_write) { v->why_ro = "uses features that cannot be written"; return efs_open(v, dev, 0); }
     if (r) return EFS_IO;
+    if (!sane_geometry(v->fs)) {
+        ext2fs_free(v->fs);
+        v->fs = NULL;
+        return EFS_IO;
+    }
     if (!want_write) return EFS_OK;
     return start_writing(v);
 }
@@ -188,6 +226,8 @@ static int start_writing(efs *v)
             ext2fs_free(v->fs); v->fs = NULL;
             opening = v->dev;
             if (ext2fs_open("volume", EXT2_FLAG_64BITS | EXT2_FLAG_RW, 0, 0, &efs_io_manager, &v->fs)) v->fs = NULL;
+            /* the replay may have replaced the superblock */
+            if (v->fs && !sane_geometry(v->fs)) { ext2fs_free(v->fs); v->fs = NULL; }
             opening = NULL;
             if (!v->fs) return EFS_IO;
             v->replayed = 1;
@@ -221,6 +261,7 @@ static int start_writing(efs *v)
             if (!ext2fs_bg_flags_test(v->fs, g, EXT2_BG_INODE_UNINIT)) jnl_seed(v->jnl, ext2fs_inode_bitmap_loc(v->fs, g));
         }
         set_device(v, jnl_device(v->jnl));
+        jnl_snapshot(v->jnl);
     }
     v->writable = 1;
     return EFS_OK;
@@ -256,16 +297,66 @@ failed:
 /* commits between operations, never in the middle of one */
 static int done_with(efs *v, int rc)
 {
-    if (--v->busy == 0 && v->jnl && v->writable && jnl_pending(v->jnl) >= jnl_limit(v->jnl)) {
+    if (--v->busy == 0 && v->jnl && v->writable && jnl_full(v->jnl)) {
         int r = efs_sync(v);
         if (!rc) rc = r;
     }
     return rc;
 }
 
+/* ---- space promised to grown files, as Linux's delayed allocation reserves it ---- */
+
+static uint64_t reserved_for(const efs *v, uint32_t ino)
+{
+    size_t i;
+    for (i = 0; i < v->nresv; i++) if (v->resv[i].ino == ino) return v->resv[i].blocks;
+    return 0;
+}
+
+static void unreserve(efs *v, uint32_t ino, uint64_t blocks)
+{
+    size_t i;
+    for (i = 0; i < v->nresv; i++) {
+        if (v->resv[i].ino != ino) continue;
+        if (blocks > v->resv[i].blocks) blocks = v->resv[i].blocks;
+        v->resv[i].blocks -= blocks;
+        v->reserved -= blocks;
+        if (!v->resv[i].blocks) v->resv[i] = v->resv[--v->nresv];
+        return;
+    }
+}
+
+static int reserve(efs *v, uint32_t ino, uint64_t blocks)
+{
+    size_t i;
+    for (i = 0; i < v->nresv && v->resv[i].ino != ino; i++) { }
+    if (i == v->nresv) {
+        if (v->nresv == v->cresv) {
+            size_t cap = v->cresv ? v->cresv * 2 : 16;
+            void *p = realloc(v->resv, cap * sizeof *v->resv);
+            if (!p) return -1;
+            v->resv = p; v->cresv = cap;
+        }
+        v->resv[i].ino = ino; v->resv[i].blocks = 0; v->nresv++;
+    }
+    v->resv[i].blocks += blocks;
+    v->reserved += blocks;
+    return 0;
+}
+
+/* free blocks nobody has been promised */
+static uint64_t unpromised(const efs *v)
+{
+    uint64_t avail = ext2fs_free_blocks_count(v->fs->super);
+    return avail > v->reserved ? avail - v->reserved : 0;
+}
+
+void efs_release(efs *v, uint32_t ino) { unreserve(v, ino, ~0ULL); }
+
 void efs_close(efs *v)
 {
     int clean;
+    free(v->resv); v->resv = NULL; v->nresv = v->cresv = 0; v->reserved = 0;
     forget_dirs(v);
     if (!v->fs) return;
     clean = v->writable && !efs_sync(v) && !v->dev->write_failed;
@@ -290,7 +381,7 @@ void efs_close(efs *v)
 void efs_space(efs *v, uint64_t *total, uint64_t *avail)
 {
     *total = ext2fs_blocks_count(v->fs->super) * v->fs->blocksize;
-    *avail = ext2fs_free_blocks_count(v->fs->super) * v->fs->blocksize;
+    *avail = unpromised(v) * v->fs->blocksize;
 }
 
 /* ---- names ---- */
@@ -464,6 +555,66 @@ int efs_getattr(efs *v, uint32_t ino, efs_stat *st)
     return EFS_OK;
 }
 
+/* Symlinks are followed here rather than with ext2fs_namei_follow, which reads one block
+   for a long link but trusts the length stored on disk, so a damaged or crafted volume
+   makes it read past its buffer. */
+#define MAX_LINKS 8
+
+/* The target of symlink ino, at most one block long. NULL if it cannot be trusted. */
+static char *link_target(efs *v, const struct ext2_inode *in, ext2_ino_t ino, size_t *len)
+{
+    struct ext2_inode copy = *in;
+    uint64_t size = EXT2_I_SIZE(&copy);
+    blk64_t block = 0;
+    char *buf;
+
+    if (!size || size >= v->fs->blocksize || (in->i_flags & EXT4_INLINE_DATA_FL)) return NULL;
+    if (!(buf = malloc(v->fs->blocksize))) return NULL;
+    if (ext2fs_is_fast_symlink(&copy)) {
+        if (size >= sizeof copy.i_block) goto fail;
+        memcpy(buf, copy.i_block, (size_t)size);
+    } else if (ext2fs_bmap2(v->fs, ino, &copy, NULL, 0, 0, NULL, &block) || !block
+               || block >= ext2fs_blocks_count(v->fs->super)
+               || io_channel_read_blk64(v->fs->io, block, 1, buf)) goto fail;
+    *len = (size_t)size;
+    return buf;
+fail:
+    free(buf);
+    return NULL;
+}
+
+/* Follows path from dir. links counts every link followed, so loops and chains end. */
+static int resolve(efs *v, ext2_ino_t dir, const char *path, size_t len, int *links, ext2_ino_t *out)
+{
+    size_t i = 0;
+    ext2_ino_t at = dir;
+
+    if (len && path[0] == '/') at = EXT2_ROOT_INO;
+    while (i < len) {
+        size_t start;
+        ext2_ino_t ino;
+        struct ext2_inode in;
+        while (i < len && path[i] == '/') i++;
+        start = i;
+        while (i < len && path[i] != '/') i++;
+        if (i == start) break;
+        if (i - start > 255 || ext2fs_lookup(v->fs, at, path + start, (int)(i - start), NULL, &ino)
+            || ext2fs_read_inode(v->fs, ino, &in)) return -1;
+        if (LINUX_S_ISLNK(in.i_mode)) {
+            size_t n = 0;
+            char *target;
+            int r;
+            if (++*links > MAX_LINKS || !(target = link_target(v, &in, ino, &n))) return -1;
+            r = resolve(v, at, target, n, links, &ino);
+            free(target);
+            if (r) return -1;
+        }
+        at = ino;
+    }
+    *out = at;
+    return 0;
+}
+
 int efs_child(efs *v, const efs_node *dir, const efs_ent *e, efs_node *out)
 {
     struct ext2_inode in;
@@ -481,8 +632,9 @@ int efs_child(efs *v, const efs_node *dir, const efs_ent *e, efs_node *out)
     if (ext2fs_read_inode(v->fs, e->ino, &in)) return EFS_IO;
     if (LINUX_S_ISLNK(in.i_mode)) {
         ext2_ino_t target = 0;
-        /* libext2fs bounds the link count; a broken or looping link stays a link */
-        if (!ext2fs_namei_follow(v->fs, EXT2_ROOT_INO, dir->ino, n.name, &target) && target != e->ino
+        int links = 0;
+        /* a broken or looping link stays a link */
+        if (!resolve(v, dir->ino, n.name, (size_t)n.name_len, &links, &target) && target != e->ino
             && !efs_getattr(v, target, &st)) {
             int seen = 0;
             if (LINUX_S_ISDIR(st.mode))
@@ -558,17 +710,71 @@ int efs_locked(efs *v, const efs_node *n)
     return (st.flags & IMMUTABLE_FLAGS) != 0;
 }
 
+/* where a file block is on disk; 0 for a hole or space that was never written */
+static int disk_block(efs *v, uint32_t ino, struct ext2_inode *in, uint64_t block, blk64_t *out)
+{
+    int flags = 0;
+    *out = 0;
+    if (ext2fs_bmap2(v->fs, ino, in, NULL, 0, block, &flags, out)) return -1;
+    if (flags & BMAP_RET_UNINIT) *out = 0;
+    return *out && *out >= ext2fs_blocks_count(v->fs->super) ? -1 : 0;
+}
+
+/* Reads neighbouring blocks with one request, up to 1 MiB, instead of one block at a
+   time: the larger part of what Linux gains from its read-ahead. */
+static int read_blocks(efs *v, uint32_t ino, struct ext2_inode *in, uint64_t off, char *buf,
+                       uint32_t len, uint32_t *done)
+{
+    uint32_t bs = v->fs->blocksize, max = (1u << 20) / bs;
+    char *part = NULL;
+    int r = EFS_IO;
+    while (len) {
+        uint64_t block = off / bs;
+        uint32_t skip = (uint32_t)(off % bs), count = 1, n;
+        blk64_t at, next;
+        if (disk_block(v, ino, in, block, &at)) goto out;
+        if (skip || len < bs) {         /* part of a block */
+            n = bs - skip < len ? bs - skip : len;
+            if (!at) memset(buf, 0, n);
+            else {
+                if (!part && !(part = malloc(bs))) goto out;
+                if (io_channel_read_blk64(v->fs->io, at, 1, part)) goto out;
+                memcpy(buf, part + skip, n);
+            }
+        } else {                        /* whole blocks: take the neighbours along */
+            while (count < max && count < len / bs) {
+                if (disk_block(v, ino, in, block + count, &next)) goto out;
+                if (at ? next != at + count : next != 0) break;
+                count++;
+            }
+            n = count * bs;
+            if (!at) memset(buf, 0, n);
+            else if (io_channel_read_blk64(v->fs->io, at, (int)count, buf)) goto out;
+        }
+        buf += n; off += n; len -= n; *done += n;
+    }
+    r = EFS_OK;
+out:
+    free(part);
+    return r;
+}
+
 int efs_read(efs *v, uint32_t ino, uint64_t off, void *buf, uint32_t len, uint32_t *done)
 {
     struct ext2_inode in;
     ext2_file_t f;
     __u64 pos;
     unsigned got;
+    size_t stored = 0;
     *done = 0;
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (in.i_flags & 0x800) return EFS_DENIED;
     if (off >= EXT2_I_SIZE(&in)) return EFS_OK;
     if (len > EXT2_I_SIZE(&in) - off) len = (uint32_t)(EXT2_I_SIZE(&in) - off);
+    if (!(in.i_flags & EXT4_INLINE_DATA_FL)) return read_blocks(v, ino, &in, off, buf, len, done);
+    /* a small file stored in the inode itself; libext2fs reads past its buffer if such a
+       file claims to be longer than what is stored there */
+    if (ext2fs_inline_data_size(v->fs, ino, &stored) || EXT2_I_SIZE(&in) > stored) return EFS_IO;
     if (ext2fs_file_open(v->fs, ino, 0, &f)) return EFS_IO;
     if (ext2fs_file_llseek(f, off, EXT2_SEEK_SET, &pos)) goto fail;
     while (len) {
@@ -640,15 +846,18 @@ static int write_step(efs *v, uint32_t ino, uint64_t off, const void *buf, uint3
     __u64 pos;
     unsigned put;
     errcode_t r;
-    uint64_t end = off + len;
+    uint64_t end = off + len, before;
 
     if (!v->writable || v->dev->write_failed) return EFS_RDONLY;
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (!len) return EFS_OK;
     if (end < off) return EFS_NOSPACE;
     /* refuse early rather than fail half way through the allocation */
-    if (end > EXT2_I_SIZE(&in) && len / v->fs->blocksize + 16 > ext2fs_free_blocks_count(v->fs->super))
-        return EFS_NOSPACE;
+    {
+        uint64_t need = len / v->fs->blocksize + 16, own = reserved_for(v, ino);
+        if (end > EXT2_I_SIZE(&in) && need > own && need - own > unpromised(v)) return EFS_NOSPACE;
+        before = ext2fs_get_stat_i_blocks(v->fs, &in);
+    }
     changed(v);
     if ((r = ext2fs_file_open(v->fs, ino, EXT2_FILE_WRITE, &f))) return err(r);
     r = ext2fs_file_llseek(f, off, EXT2_SEEK_SET, &pos);
@@ -660,6 +869,10 @@ static int write_step(efs *v, uint32_t ino, uint64_t off, const void *buf, uint3
     if (!r && end > ext2fs_file_get_size(f)) r = ext2fs_file_set_size2(f, end);
     { errcode_t c = ext2fs_file_close(f); if (!r) r = c; }
     if (ext2fs_read_inode(v->fs, ino, &in)) return EFS_IO;
+    {   /* what was just allocated no longer needs to be held back */
+        uint64_t after = ext2fs_get_stat_i_blocks(v->fs, &in);
+        if (after > before) unreserve(v, ino, (after - before) / (v->fs->blocksize / 512));
+    }
     touch(&in);
     if (ext2fs_write_inode(v->fs, ino, &in) && !r) return EFS_IO;
     return err(r);
@@ -674,6 +887,13 @@ static int do_truncate(efs *v, uint32_t ino, uint64_t size)
     if (ext2fs_read_inode(v->fs, ino, &in) || !LINUX_S_ISREG(in.i_mode)) return EFS_IO;
     if (size >= (1ULL << 32) * v->fs->blocksize) return EFS_NOSPACE;
     if (size == EXT2_I_SIZE(&in)) return EFS_OK;
+    {   /* grown files get their space promised now: a later write must not find the disk full */
+        uint64_t bs = v->fs->blocksize, was = (EXT2_I_SIZE(&in) + bs - 1) / bs, now = (size + bs - 1) / bs;
+        if (now > was) {
+            uint64_t need = now - was;
+            if (need + need / 256 + 64 > unpromised(v) || reserve(v, ino, need)) return EFS_NOSPACE;
+        } else unreserve(v, ino, was - now);
+    }
     changed(v);
     if ((r = ext2fs_file_open(v->fs, ino, EXT2_FILE_WRITE, &f))) return err(r);
     r = ext2fs_file_set_size2(f, size);
@@ -695,6 +915,10 @@ static int do_set_mtime(efs *v, uint32_t ino, int64_t mtime)
     return err(ext2fs_write_inode(v->fs, ino, &in));
 }
 
+/* Every Linux user can read and write what is created from Windows. */
+#define NEW_FILE_MODE (LINUX_S_IFREG | 0666)
+#define NEW_DIR_MODE  (LINUX_S_IFDIR | 0777)
+
 static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *out)
 {
     struct ext2_inode in, parent;
@@ -712,7 +936,7 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
     if (ext2fs_read_inode(v->fs, n.parent, &parent)) return EFS_IO;
     if (parent.i_flags & (EXT2_IMMUTABLE_FL | 0x800)) return EFS_DENIED;
     changed(v);
-    if ((r = ext2fs_new_inode(v->fs, n.parent, isdir ? LINUX_S_IFDIR | 0777 : LINUX_S_IFREG | 0777, 0, &ino)))
+    if ((r = ext2fs_new_inode(v->fs, n.parent, isdir ? NEW_DIR_MODE : NEW_FILE_MODE, 0, &ino)))
         return err(r);
     if (isdir) {
         r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
@@ -720,13 +944,13 @@ static int do_create(efs *v, const u16 *path, size_t len, int isdir, efs_node *o
             r = ext2fs_mkdir(v->fs, n.parent, ino, n.name);
         if (r) return err(r);
         if (ext2fs_read_inode(v->fs, ino, &in)) return EFS_IO;
-        in.i_mode = LINUX_S_IFDIR | 0777;
+        in.i_mode = NEW_DIR_MODE;
         if (ext2fs_write_inode(v->fs, ino, &in)) return EFS_IO;
     } else {
         if ((r = link_entry(v, n.parent, n.name, ino, EXT2_FT_REG_FILE))) return err(r);
         ext2fs_inode_alloc_stats2(v->fs, ino, 1, 0);
         memset(&in, 0, sizeof in);
-        in.i_mode = LINUX_S_IFREG | 0777;
+        in.i_mode = NEW_FILE_MODE;
         in.i_links_count = 1;
         if (ext2fs_has_feature_extents(v->fs->super)) {
             ext2_extent_handle_t h;
@@ -788,6 +1012,7 @@ static int release(efs *v, uint32_t ino)
     if (ext2fs_inode_has_valid_blocks2(v->fs, &in) && ext2fs_punch(v->fs, ino, &in, NULL, 0, ~0ULL)) return EFS_IO;
     ext2fs_inode_alloc_stats2(v->fs, ino, -1, isdir);
     v->freed[ino & 0xFFFF]++;
+    efs_release(v, ino);
     return EFS_OK;
 }
 
@@ -935,7 +1160,117 @@ static int new_uuid(void *out)
     return 0;
 }
 
+/* ---- gathering writes while formatting ----
+   libext2fs builds an ext2/3 journal one block at a time. Small writes are held here and
+   go out sorted, neighbours together. A format cut short leaves nothing usable either
+   way, so their order does not matter. */
+
+#define GATHER 8192     /* blocks of 4 KiB: 32 MiB */
+
+typedef struct { uint64_t block; uint32_t slot; } gathered;
+typedef struct {
+    efs_dev dev, *to;
+    uint8_t *data, *run;
+    gathered *g;
+    uint32_t index[GATHER * 2];     /* 0 is empty, otherwise entry of g + 1 */
+    size_t n;
+} gather;
+
+static size_t gather_find(const gather *w, uint64_t block)
+{
+    size_t h = (size_t)((block * 0x9E3779B97F4A7C15ULL) >> 32) % (GATHER * 2);
+    while (w->index[h] && w->g[w->index[h] - 1].block != block) h = (h + 1) % (GATHER * 2);
+    return h;
+}
+
+static int by_number(const void *a, const void *b)
+{
+    uint64_t x = ((const gathered *)a)->block, y = ((const gathered *)b)->block;
+    return x < y ? -1 : x > y;
+}
+
+static int gather_out(gather *w)
+{
+    size_t i, len = 0;
+    qsort(w->g, w->n, sizeof *w->g, by_number);
+    for (i = 0; i < w->n; i++) {
+        memcpy(w->run + len * 4096, w->data + (size_t)w->g[i].slot * 4096, 4096);
+        len++;
+        if (len == 256 || i + 1 == w->n || w->g[i + 1].block != w->g[i].block + 1) {
+            if (w->to->write(w->to, (w->g[i].block + 1 - len) * 4096, w->run, (uint32_t)len * 4096))
+                return -1;
+            len = 0;
+        }
+    }
+    w->n = 0;
+    memset(w->index, 0, sizeof w->index);
+    return 0;
+}
+
+/* writes out what is waiting if a request cannot be served beside it */
+static int gather_clear_of(gather *w, uint64_t off, uint32_t len)
+{
+    uint64_t b;
+    for (b = off / 4096; b <= (off + len - 1) / 4096; b++)
+        if (w->index[gather_find(w, b)]) return gather_out(w);
+    return 0;
+}
+
+static int gather_read(efs_dev *d, uint64_t off, void *buf, uint32_t len)
+{
+    gather *w = d->ctx;
+    if (len && off / 4096 == (off + len - 1) / 4096) {
+        uint32_t at = w->index[gather_find(w, off / 4096)];
+        if (at) { memcpy(buf, w->data + (size_t)w->g[at - 1].slot * 4096 + off % 4096, len); return 0; }
+    } else if (len && gather_clear_of(w, off, len)) return -1;
+    return w->to->read(w->to, off, buf, len);
+}
+
+static int gather_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
+{
+    gather *w = d->ctx;
+    size_t h;
+    if (len != 4096 || off % 4096) {
+        if (len && gather_clear_of(w, off, len)) return -1;
+        return w->to->write(w->to, off, buf, len);
+    }
+    h = gather_find(w, off / 4096);
+    if (!w->index[h]) {
+        if (w->n == GATHER) {
+            if (gather_out(w)) return -1;
+            h = gather_find(w, off / 4096);
+        }
+        w->g[w->n].block = off / 4096; w->g[w->n].slot = (uint32_t)w->n;
+        w->index[h] = (uint32_t)++w->n;
+    }
+    memcpy(w->data + (size_t)w->g[w->index[h] - 1].slot * 4096, buf, 4096);
+    return 0;
+}
+
+static int gather_flush(efs_dev *d)
+{
+    gather *w = d->ctx;
+    return gather_out(w) || (w->to->flush && w->to->flush(w->to)) ? -1 : 0;
+}
+
+static int make_filesystem(efs_dev *dev, uint64_t size, int type, const char *label);
+
 int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
+{
+    gather *w = calloc(1, sizeof *w);
+    int r = EFS_IO;
+    if (w && (w->data = malloc((size_t)GATHER * 4096)) && (w->run = malloc(1u << 20))
+        && (w->g = malloc(GATHER * sizeof *w->g))) {
+        w->to = dev;
+        w->dev.read = gather_read; w->dev.write = gather_write; w->dev.flush = gather_flush; w->dev.ctx = w;
+        r = make_filesystem(&w->dev, size, type, label);
+        if (!r && (gather_out(w) || (dev->flush && dev->flush(dev)))) r = EFS_IO;
+    }
+    if (w) { free(w->data); free(w->run); free(w->g); free(w); }
+    return r;
+}
+
+static int make_filesystem(efs_dev *dev, uint64_t size, int type, const char *label)
 {
     struct ext2_super_block p;
     ext2_filsys fs = NULL;
@@ -982,6 +1317,10 @@ int efs_format(efs_dev *dev, uint64_t size, int type, const char *label)
     if ((r = ext2fs_allocate_tables(fs))) goto fail;
     format_stage("zeroing inode tables", &stage_time, 3, type >= 3 ? 6 : 5);
     for (g = 0; g < fs->group_desc_count; g++) {
+        /* As mke2fs's lazy_itable_init: ext4 marks the unused part of each inode table in
+           the group descriptor, so only the first group, which gets the first files, needs
+           zeros now. Linux zeroes the rest in the background after mounting. */
+        if (type == 4 && g && ext2fs_bg_flags_test(fs, g, EXT2_BG_INODE_UNINIT)) continue;
         if ((r = ext2fs_zero_blocks2(fs, ext2fs_inode_table_loc(fs, g), (int)fs->inode_blocks_per_group, NULL, NULL)))
             goto fail;
         ext2fs_bg_flags_set(fs, g, EXT2_BG_INODE_ZEROED);

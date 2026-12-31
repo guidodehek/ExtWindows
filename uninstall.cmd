@@ -1,3 +1,1 @@
-@echo off
-"%~dp0ExtWindows.exe" uninstall
-pause
+@cd /d "%SystemRoot%" & "%~dp0ExtWindows.exe" uninstall & pause & exit /b

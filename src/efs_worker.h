@@ -52,6 +52,7 @@ int efs_remote_read(efs_remote *r, uint32_t ino, uint64_t off, void *buf, uint32
 int efs_remote_write(efs_remote *r, uint32_t ino, uint64_t off, const void *buf, uint32_t len);
 int efs_remote_truncate(efs_remote *r, uint32_t ino, uint64_t size);
 int efs_remote_set_mtime(efs_remote *r, uint32_t ino, int64_t mtime);
+int efs_remote_release(efs_remote *r, uint32_t ino);
 int efs_remote_create(efs_remote *r, const u16 *path, size_t len, int isdir, efs_node *node);
 int efs_remote_can_remove(efs_remote *r, const efs_node *node);
 int efs_remote_remove(efs_remote *r, const u16 *path, size_t len);

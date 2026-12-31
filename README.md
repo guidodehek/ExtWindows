@@ -9,8 +9,8 @@ Mount ext2, ext3 and ext4 partitions in Windows Explorer as drive letters, using
 
 ## Requirements
 
-- 64-bit Windows 10 or 11
 - [WinFsp](https://winfsp.dev) installed before ExtWindows
+- 64-bit Windows 10 or 11
 
 The source archive does not include a prebuilt executable. Build
 `dist\\ExtWindows.exe` using the instructions in
@@ -38,13 +38,35 @@ interactive formatter with administrator privileges. The **Version** and
 The installer supports these commands:
 
 ```console
-ExtWindows.exe install [--current-user] [--read-only]
+ExtWindows.exe install [--current-user | --all-users] [--read-only]
 ExtWindows.exe uninstall
 ```
 
-By default, all interactive users can access mounted drives. Use `--current-user`
-to restrict the mounted-drive ACL to the installing account. The `--all-users`
-option is also accepted explicitly.
+By default every user who is signed in can read and write the mounted drives.
+`--current-user` limits them to the installing account. If you elevate with a
+different administrator account, that means the administrator's account; pass the
+intended user's SID as the argument instead. With `--read-only` nothing is ever
+written, whatever the settings below say.
+
+### Writing
+
+Partitions are mounted **writable**. An administrator can make one read-only, and
+undo that:
+
+```console
+ExtWindows.exe deny-write L:
+ExtWindows.exe allow-write L:
+```
+
+The drive menu has the same commands (**Make read-only**, **Allow writing**). The
+choice is stored per file system (by UUID) and the drive is mounted again.
+`install --read-only` mounts everything read-only, for looking at a disk without
+changing it.
+
+Linux permissions are not enforced for Windows users. Anyone who can access a
+Linux system partition can change any file in that installation, including
+passwords and programs that run as root. Make such partitions read-only unless
+you need to write to them.
 
 There is no manual image-mount command. Linux partitions are mounted automatically
 by the service when detected. To disconnect an ExtWindows drive, use **Unmount**
@@ -68,9 +90,8 @@ ExtWindows.exe unmount L:
 ```
 
 Before stopping the WinFsp dispatcher, ExtWindows performs a final filesystem
-sync. A normal unmount is refused while ExtWindows still has open file or
-directory handles. The command reports the paths of tracked open files and
-directories to help identify what is keeping the volume busy.
+sync. A normal unmount is refused while files on the drive are open, and lists
+them. Open folders, such as an Explorer window showing the drive, do not block it.
 
 A user allowed to access the mounted drive can perform a normal unmount without
 elevation. In the default all-users installation, this means any interactive user;
@@ -100,61 +121,56 @@ These commands require administrator privileges:
 
 ```console
 ExtWindows.exe list
-ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4> [label] [-y]
+ExtWindows.exe format                  # choose a drive from a list
+ExtWindows.exe format E: ext4 mylabel
+ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]
 ```
 
-The `list` command displays disks and partitions. The command-line formatter
-takes the disk number, partition number, filesystem type and an optional label.
-You must type `FORMAT` to confirm unless you explicitly pass `-y`.
+`ExtWindows.exe format` shows one numbered list of the drives that can be
+formatted, with their letter, size, file system, label and model; enter a number
+or a drive letter. You can also name the drive by its letter, including an ext
+drive that ExtWindows shows in Explorer, or by the disk and partition numbers
+that `list` displays, which also reaches partitions without a letter. You must
+type `FORMAT` to confirm unless you explicitly
+pass `-y`.
 
-You can also open the interactive formatter using **Format...** in the
-ExtWindows drive context menu. It opens an elevated partition selector; only
-partitions of Linux type are accepted.
+You can format a Windows data partition (NTFS, exFAT, FAT) as ext, and an ext
+partition as NTFS, exFAT or FAT. The partition type is changed to match. NTFS,
+exFAT and FAT are created by Windows itself. FAT32 is limited to 32 GB and FAT
+to 4 GB. System, boot, recovery, reserved and hidden partitions are refused, as
+is the partition Windows runs from.
+
+A drive formatted as a whole, without a partition table, can also be formatted.
+For ext2/3/4 an MBR table with one partition is created first; such a table
+covers at most 2 TiB with 512-byte sectors. NTFS, exFAT and FAT are written over
+the whole drive, which then needs a drive letter beforehand.
+
+**Format...** in the ExtWindows context menu of a drive opens the formatter
+with that drive already selected. If it cannot be formatted, such as the Windows
+drive, the list is shown instead.
 
 Format progress reports the elapsed time spent in each filesystem-creation
 phase, which can help identify slow stages.
 
-### Preparing a partition
-
-If a partition is not identified as a Linux partition, you can change its type
-using DiskPart. Run DiskPart as administrator and select the intended disk and
-partition:
-
-```text
-list disk
-select disk N
-list partition
-select partition M
-```
-
-Then set the partition type. Use the GPT identifier for a GPT disk:
-
-```text
-set id=0FC63DAF-8483-4772-8E79-3D69D8477DE4
-```
-
-For an MBR disk, use:
-
-```text
-set id=83
-```
-
-**Check the disk and partition numbers carefully. Formatting erases the
-selected partition. Make sure you have selected the correct device before
-proceeding.**
-
 ## Journaling and data safety
 
-ext3 and ext4 use a journal to help keep filesystem metadata consistent after
-an unexpected shutdown. In the common `ordered` journaling mode, metadata is
-journaled, while file data is written to its normal location before the
-corresponding metadata is committed. Other journaling modes have different
-data guarantees.
+ext3 and ext4 use a journal to keep the filesystem consistent after an
+unexpected shutdown. ExtWindows writes blocks that were free before the change,
+such as the contents of a new file, straight to their normal location, as
+Linux's `ordered` mode does. It flushes them before committing the metadata that
+points to them. Everything else, including rewritten parts of existing files,
+goes through the journal first.
 
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written.
+partially written. File data written by programs is not held back in Windows'
+write cache; files that are only read remain cached. ExtWindows commits pending
+changes about every five seconds while a volume is dirty, or sooner when the
+32 MiB journal limit is reached, when a program flushes a file, and on unmount.
+File closes do not force a transaction; metadata from many small files is grouped. Copy progress can briefly get ahead
+of physical device writes between commits, then pause while pending journal
+data is written. Unmount the drive before unplugging it.
 
 A device must honour cache-flush requests for the strongest durability
 guarantees. Some USB storage devices do not reliably honour them.
@@ -189,26 +205,38 @@ Linux after ensuring the filesystem is unmounted.
   unplugging a disk or changing its partitions.
 - Files and directories reached through a Linux symbolic link are read-only.
   Deleting a symbolic link removes the link itself, not its target.
-- New files and directories are created with Linux mode `0777`. Formatting
-  also sets the root directory and `lost+found` to `0777`.
+- New files are created with Linux mode `0666` and new directories with `0777`, so
+  every Linux user can read and write them. Formatting also sets the root
+  directory and `lost+found` to `0777`. Existing files keep their permissions.
 - Linux mode bits are stored on disk, but Windows access is governed by the
   WinFsp security descriptor. POSIX mode `0777` does not bypass Windows
   account permissions.
 - LVM, Linux RAID and LUKS are not supported.
 - Log file: `C:\\Program Files\\ExtWindows\\ExtWindows.log`
 
+## How the service is protected
+
+The service runs as LocalSystem and does the disk I/O for one partition at a time.
+The file system is parsed by a second process with a restricted LocalService token,
+low integrity, a memory limit, no dynamic code and a time limit per operation. A
+Windows Firewall rule keeps the program off the network. The restricted process can
+still read files that every Windows user can read. See `SECURITY.md`.
+
 ## Uninstall
 
-Run `uninstall.cmd` as an administrator.
+Run `uninstall.cmd`, or `ExtWindows.exe uninstall`. This removes the service, the
+drive menu, the `PATH` entry, the firewall rule, the settings, and the
+`C:\Program Files\ExtWindows` folder including the log. The folder disappears a
+few seconds after the command finishes. WinFsp is not removed.
 
 ## Source and licence
 
 ExtWindows is licensed under **GPL-3.0-or-later**.
 
-- **Build** (mingw-w64): `E2SRC=<e2fsprogs 1.47.2> sh build.sh`
-- **Tests:** `E2=<native e2fsprogs build> sh test/run.sh` and
-  `sh test/crash.sh`
-- Uses libext2fs from [e2fsprogs 1.47.2](https://github.com/tytso/e2fsprogs)
+- **Build** (mingw-w64): `E2SRC=<e2fsprogs 1.47.4> sh build.sh`
+- **Tests:** `E2=<native e2fsprogs build> sh tests/run.sh` and
+  `sh tests/crash.sh`
+- Uses libext2fs from [e2fsprogs 1.47.4](https://github.com/tytso/e2fsprogs)
   (LGPL-2).
 - Inspired by Ext4Windows by Mateuscruz19.
 - WinFsp – Windows File System Proxy, Copyright (C) Bill Zissimopoulos:
