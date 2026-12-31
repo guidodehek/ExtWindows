@@ -121,12 +121,17 @@ These commands require administrator privileges:
 
 ```console
 ExtWindows.exe list
+ExtWindows.exe format                  # choose a drive from a list
+ExtWindows.exe format E: ext4 mylabel
 ExtWindows.exe format <disk> <partition> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]
 ```
 
-The `list` command displays disks, partitions, what they hold and their drive
-letters. The formatter takes the disk number, partition number, filesystem type
-and an optional label. You must type `FORMAT` to confirm unless you explicitly
+`ExtWindows.exe format` shows one numbered list of the drives that can be
+formatted, with their letter, size, file system, label and model; enter a number
+or a drive letter. You can also name the drive by its letter, including an ext
+drive that ExtWindows shows in Explorer, or by the disk and partition numbers
+that `list` displays, which also reaches partitions without a letter. You must
+type `FORMAT` to confirm unless you explicitly
 pass `-y`.
 
 You can format a Windows data partition (NTFS, exFAT, FAT) as ext, and an ext
@@ -140,8 +145,9 @@ For ext2/3/4 an MBR table with one partition is created first; such a table
 covers at most 2 TiB with 512-byte sectors. NTFS, exFAT and FAT are written over
 the whole drive, which then needs a drive letter beforehand.
 
-You can also open the interactive formatter using **Format...** in a drive's
-context menu. It opens an elevated partition selector.
+**Format...** in the ExtWindows context menu of a drive opens the formatter
+with that drive already selected. If it cannot be formatted, such as the Windows
+drive, the list is shown instead.
 
 Format progress reports the elapsed time spent in each filesystem-creation
 phase, which can help identify slow stages.

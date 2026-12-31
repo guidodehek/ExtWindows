@@ -72,6 +72,9 @@ if $W/mbr $W/pt make && sfdisk -d $W/pt 2>/dev/null | grep -q 'start= *2048, siz
   echo "PASS partition table"
 else echo "FAIL partition table"; sfdisk -d $W/pt; fail=1; fi
 
+# naming a drive when formatting
+gcc -Wall -Werror tests/pick_test.c -o $W/pick && $W/pick || fail=1
+
 # space promised to grown files
 gcc -g -Wall -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined -I$E2/lib -I$SRC/lib tests/reserve_test.c src/efs.c src/jnl.c \
   $E2/lib/libext2fs.a $E2/lib/libcom_err.a -lpthread -o $W/r || exit 1

@@ -329,6 +329,126 @@ static const char *unsuitable(int type, const char *label, const wchar_t *wide, 
     return NULL;
 }
 
+/* the letter ExtWindows serves this ext partition under, or 0 */
+static wchar_t ext_letter(source *s)
+{
+    uint8_t uuid[16];
+    DWORD drives = GetLogicalDrives(), want, serial;
+    int i;
+    if (broker_read_uuid(s, uuid)) return 0;
+    memcpy(&want, uuid, sizeof want);
+    for (i = 0; i < 26; i++) {
+        wchar_t root[] = L"A:\\", fsname[16] = {0};
+        root[0] = (wchar_t)(L'A' + i);
+        if ((drives >> i & 1) && GetVolumeInformationW(root, NULL, 0, &serial, NULL, NULL, fsname, 16)
+            && serial == want && !wcscmp(fsname, L"ext4")) return root[0];
+    }
+    return 0;
+}
+
+/* the drive's maker and model, to tell drives apart */
+static void disk_name(HANDLE disk, wchar_t *out, size_t cap)
+{
+    STORAGE_PROPERTY_QUERY q;
+    union { STORAGE_DEVICE_DESCRIPTOR d; char b[1025]; } x;
+    DWORD got = 0, at[2], i;
+    size_t n = 0;
+    memset(&q, 0, sizeof q);
+    memset(&x, 0, sizeof x);
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    out[0] = 0;
+    if (!disk_ioctl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &x, 1024, &got)) return;
+    at[0] = x.d.VendorIdOffset;
+    at[1] = x.d.ProductIdOffset;
+    for (i = 0; i < 2; i++) {
+        const char *c;
+        size_t start = n;
+        if (!at[i] || at[i] >= got) continue;
+        if (n && n + 1 < cap) out[n++] = L' ';
+        for (c = x.b + at[i]; *c && n + 1 < cap; c++)
+            if (*c >= 32 && *c < 127 && (*c != ' ' || (n > start && out[n - 1] != L' '))) out[n++] = (wchar_t)*c;
+        while (n && out[n - 1] == L' ') n--;
+    }
+    if (x.d.BusType == BusTypeUsb && n + 7 < cap) { wcscpy(out + n, L" (USB)"); n += 6; }
+    out[n] = 0;
+}
+
+/* a partition that may be formatted, as offered to the user */
+typedef struct {
+    int disk;
+    DWORD number;
+    uint64_t len;
+    const char *what;
+    wchar_t letter, label[34], name[64];
+} choice;
+
+#define MAX_CHOICES 64
+
+static void volume_label(source *s, choice *c)
+{
+    wchar_t root[] = L"A:\\";
+    c->label[0] = 0;
+    if (c->letter) {
+        root[0] = c->letter;
+        if (!GetVolumeInformationW(root, c->label, 33, NULL, NULL, NULL, NULL, 0)) c->label[0] = 0;
+    } else if (!strncmp(c->what, "ext", 3)) {
+        uint8_t sb[1024];
+        int n;
+        if (s->len < 2048 || raw_io(s, 1024, sb, sizeof sb, 0)) return;
+        n = MultiByteToWideChar(CP_UTF8, 0, (const char *)sb + 0x78,
+                                (int)strnlen((const char *)sb + 0x78, 16), c->label, 33);
+        c->label[n] = 0;
+    }
+}
+
+static int find_choices(choice *out)
+{
+    int disk, n = 0;
+    DWORD i;
+    for (disk = 0; disk < 32; disk++) {
+        source s = {0};
+        DRIVE_LAYOUT_INFORMATION_EX *l;
+        s.h = open_disk(disk, 0, &s.sector, &s.disk_len);
+        if (s.h == INVALID_HANDLE_VALUE) continue;
+        if ((l = layout(s.h))) {
+            for (i = 0; i < l->PartitionCount && n < MAX_CHOICES; i++) {
+                PARTITION_INFORMATION_EX *p = &l->PartitionEntry[i];
+                choice *c = &out[n];
+                wchar_t letters[80], *at;
+                if (!format_partition_range_valid(l, i, s.disk_len) || protected_partition(disk, p)) continue;
+                s.base = (uint64_t)p->StartingOffset.QuadPart;
+                s.len = (uint64_t)p->PartitionLength.QuadPart;
+                c->disk = disk;
+                c->number = p->PartitionNumber;
+                c->len = s.len;
+                c->what = contents(&s);
+                drive_letters(disk, s.base, s.len, letters);
+                for (at = letters; *at == L' '; at++) { }
+                c->letter = *at ? *at : ext_letter(&s);
+                volume_label(&s, c);
+                disk_name(s.h, c->name, 64);
+                n++;
+            }
+            free(l);
+        }
+        CloseHandle(s.h);
+    }
+    return n;
+}
+
+/* the one choice with this letter, or -1 */
+static int by_letter(const choice *c, int n, wchar_t letter)
+{
+    int i, found = -1;
+    for (i = 0; i < n; i++)
+        if (c[i].letter == letter) {
+            if (found >= 0) return -1;
+            found = i;
+        }
+    return found;
+}
+
 static void list_partitions(void)
 {
     int disk;
@@ -346,6 +466,10 @@ static void list_partitions(void)
                 s.len = (uint64_t)p->PartitionLength.QuadPart;
                 wchar_t letters[80];
                 drive_letters(disk, s.base, s.len, letters);
+                if (!letters[0]) {
+                    wchar_t served = ext_letter(&s);
+                    if (served) _snwprintf(letters, 79, L"  %c:", served);
+                }
                 wprintf(L"disk %d  partition %lu  %8.1f GB  %-22hs%-8ls%ls\n", disk, p->PartitionNumber,
                         s.len / 1e9, contents(&s), letters,
                         protected_partition(disk, p) ? L"  [protected]"
@@ -531,21 +655,52 @@ out:
     return rc;
 }
 
-static int interactive_format(void)
+/* one line from the user, without the line end; 0 if there is none or it does not fit */
+static int ask(wchar_t *out, int cap)
 {
-    wchar_t fs[64], label_w[64] = {0};
+    size_t n;
+    if (!fgetws(out, cap, stdin)) return 0;
+    n = wcscspn(out, L"\r\n");
+    if (out[n]) out[n] = 0;
+    else if (n == (size_t)cap - 1 && !feof(stdin)) {
+        int ch;
+        while ((ch = getwchar()) != L'\n' && ch != WEOF) { }
+        wprintf(L"That entry is too long.\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* letter is the drive the user started from, or 0 to offer a list */
+static int interactive_format(wchar_t letter)
+{
+    static choice c[MAX_CHOICES];
+    wchar_t fs[64], label_w[64] = {0}, typed[16];
     char label[64] = {0};
-    int disk, type, label_bytes;
-    unsigned number;
+    int type, label_bytes, i, n, pick = -1;
     size_t fs_len, label_len;
-    wprintf(L"Select the partition to format. System and recovery partitions are protected.\n\n");
-    list_partitions();
-    wprintf(L"\nDisk number: ");
-    if (wscanf(L"%d", &disk) != 1 || disk < 0 || disk > 31) return 1;
-    wprintf(L"Partition number: ");
-    if (wscanf(L"%u", &number) != 1 || !number) return 1;
-    /* Consume the newline left by wscanf so the filesystem can be read as a full line. */
-    { int ch; while ((ch = getwchar()) != L'\n' && ch != WEOF) { } }
+    n = find_choices(c);
+    if (!n) { wprintf(L"There is no drive that can be formatted.\n"); return 1; }
+    if (letter && (pick = by_letter(c, n, letter)) < 0)
+        wprintf(L"Drive %c: cannot be formatted here. Choose another drive.\n", letter);
+    if (pick < 0) {
+        wprintf(L"Which drive do you want to format?\n\n"
+                L" No.  Drive       Size  File system       Label             Disk\n");
+        for (i = 0; i < n; i++) {
+            wchar_t drive[3] = L"-";
+            if (c[i].letter) { drive[0] = c[i].letter; drive[1] = L':'; drive[2] = 0; }
+            wprintf(L"%3d   %-5ls %7.1f GB  %-18hs%-18ls%ls%lsdisk %d, partition %lu\n", i + 1, drive,
+                    c[i].len / 1e9, c[i].what, c[i].label, c[i].name, c[i].name[0] ? L", " : L"",
+                    c[i].disk, c[i].number);
+        }
+        wprintf(L"\nSystem and recovery partitions are not shown.\nNumber or drive letter (Enter to cancel): ");
+        if (!ask(typed, 16)) return 1;
+        pick = pick_number(typed, n) - 1;
+        if (pick < 0 && drive_arg(typed)) pick = by_letter(c, n, drive_arg(typed));
+        if (pick < 0) { wprintf(typed[0] ? L"That is not in the list.\n" : L"Cancelled.\n"); return 1; }
+    }
+    wprintf(L"\nSelected: %c%ls %.1f GB %hs %ls\n\n", c[pick].letter ? c[pick].letter : L'-',
+            c[pick].letter ? L":" : L"", c[pick].len / 1e9, c[pick].what, c[pick].label);
     wprintf(L"Filesystem (ext2, ext3, ext4, ntfs, exfat, fat32, fat) [ext4]: ");
     if (!fgetws(fs, sizeof fs / sizeof fs[0], stdin)) return 1;
     fs_len = wcscspn(fs, L"\r\n");
@@ -580,28 +735,43 @@ static int interactive_format(void)
         wprintf(L"Label is too long.\n");
         return 1;
     }
-    return do_format(disk, number, type, label, 0);
+    return do_format(c[pick].disk, c[pick].number, type, label, 0);
 }
 
 /* relaunches itself elevated in its own console window when needed */
 static int list_or_format(int argc, wchar_t **argv)
 {
-    int format = argc >= 5, type = 0, disk = 0, i, yes = 0, endarg = argc;
+    int format = 0, type = 0, disk = 0, i, yes = 0, endarg = argc, at = 4;
     char label[64] = {0};
     wchar_t *end;
+    static wchar_t shown[3];
+    wchar_t letter = argc >= 3 ? drive_arg(argv[2]) : 0;
     DWORD number = 0;
+    if (letter) {
+        /* Explorer passes "E:\"; the final backslash would upset the quoting when relaunching */
+        shown[0] = letter;
+        shown[1] = L':';
+        argv[2] = shown;
+        format = argc >= 4;
+        at = 3;
+    } else if (argc >= 3) {
+        format = 1;
+        if (argc < 5) return 1;
+    }
     if (format) {
-        if (endarg > 5 && !wcscmp(argv[endarg - 1], L"-y")) { yes = 1; endarg--; }
-        if (endarg < 5 || endarg > 6) return 1;
-        disk = (int)wcstol(argv[2], &end, 10);
-        if (*end || end == argv[2] || disk < 0 || disk > 31) return 1;
-        number = wcstoul(argv[3], &end, 10);
-        if (*end || !number) return 1;
-        type = parse_type(argv[4]);
+        if (endarg > at + 1 && !wcscmp(argv[endarg - 1], L"-y")) { yes = 1; endarg--; }
+        if (endarg < at + 1 || endarg > at + 2) return 1;
+        if (!letter) {
+            disk = (int)wcstol(argv[2], &end, 10);
+            if (*end || end == argv[2] || disk < 0 || disk > 31) return 1;
+            number = wcstoul(argv[3], &end, 10);
+            if (*end || !number) return 1;
+        }
+        type = parse_type(argv[at]);
         if (!type) return 1;
-        if (endarg == 6) {
-            int n = WideCharToMultiByte(CP_UTF8, 0, argv[5], -1, label, sizeof label, NULL, NULL);
-            if (!n || wcschr(argv[5], L'"') || wcschr(argv[5], L'\\')) {
+        if (endarg == at + 2) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, argv[at + 1], -1, label, sizeof label, NULL, NULL);
+            if (!n || wcschr(argv[at + 1], L'"') || wcschr(argv[at + 1], L'\\')) {
                 wprintf(L"A label is short, without quotes or backslashes.\n");
                 return 1;
             }
@@ -624,9 +794,19 @@ static int list_or_format(int argc, wchar_t **argv)
         return (int)code;
     }
     if (!format) {
-        if (argc == 2 && !wcscmp(argv[1], L"format")) return interactive_format();
+        if (!wcscmp(argv[1], L"format")) return interactive_format(letter);
         list_partitions();
         return 0;
+    }
+    if (letter) {
+        static choice c[MAX_CHOICES];
+        int n = find_choices(c), pick = by_letter(c, n, letter);
+        if (pick < 0) {
+            wprintf(L"Drive %c: cannot be formatted. Run \"ExtWindows format\" to see which drives can.\n", letter);
+            return 1;
+        }
+        disk = c[pick].disk;
+        number = c[pick].number;
     }
     return do_format(disk, number, type, label, yes);
 }

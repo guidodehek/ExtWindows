@@ -27,6 +27,7 @@
 #include "path_list.h"
 #include "ext_version.h"
 #include "mbr.h"
+#include "pick.h"
 
 #define EXTWINDOWS_VERSION "0.5.0"
 #define EXTWINDOWS_RELEASES L"https://github.com/guidodehek/ExtWindows/releases"
@@ -1449,7 +1450,7 @@ static int explorer_menu(int install, const wchar_t *exe)
     const wchar_t *labels[] = { L"Version", L"Format...", L"Unmount", L"Allow writing", L"Make read-only" };
     const wchar_t *arguments[] = {
         L"version --pause",
-        L"format --pause",
+        L"format %1 --pause",
         L"unmount %1 --pause",
         L"allow-write %1 --pause",
         L"deny-write %1 --pause"
@@ -1890,7 +1891,9 @@ static int run(int argc, wchar_t **argv)
             L"https://github.com/winfsp/winfsp\n\n"
             L"  ExtWindows install [--current-user | --all-users] [--read-only]\n  ExtWindows uninstall\n"
             L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
-            L"  ExtWindows format <disk> <partition> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]   (administrator)\n"
+            L"  ExtWindows format [X:]                         choose from a list   (administrator)\n"
+            L"  ExtWindows format <X:> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]   (administrator)\n"
+            L"  ExtWindows format <disk> <partition> <type> [label] [-y]                     (administrator)\n"
             L"  ExtWindows unmount <X:>\n"
             L"  ExtWindows allow-write <X:> | deny-write <X:>   (administrator)\n");
     return 1;
