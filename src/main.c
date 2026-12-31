@@ -39,6 +39,8 @@
 #define PIPE_CLIENT_ACCESS ((FILE_GENERIC_READ | FILE_GENERIC_WRITE) & ~FILE_CREATE_PIPE_INSTANCE)
 #define PIPE_REQUEST_TIMEOUT_MS 2000
 #define MAX_PARTS 64
+/* Bound the time acknowledged writes can wait in the filesystem journal. */
+#define JOURNAL_SYNC_INTERVAL_MS 250u
 
 /* ---- WinFsp, loaded from its install directory (never from the search path) ---- */
 
@@ -299,7 +301,7 @@ typedef struct {
     uint8_t uuid[16];
     source src;
     efs_remote worker;
-    int writable, replayed;
+    int writable, replayed, needs_sync, sync_error_logged;
     char why_ro[128];
     CRITICAL_SECTION lock;       /* protects WinFsp callback state */
     HANDLE locks[MAX_LOCKS];
@@ -379,7 +381,32 @@ static UINT64 filetime(int64_t unix_time)
 typedef struct open_handle {
     uint32_t ino, epoch; int locked, isdir; wchar_t *name; struct open_handle *next;
     int has_mtime; int64_t mtime;      /* a time set explicitly, to survive late cached writes */
+    int modified;                       /* this inode has uncommitted changes */
 } handle;
+
+/* Called under the volume lock after (or immediately before) a filesystem mutation. */
+static void mark_inode_modified(volume *m, uint32_t ino)
+{
+    handle *h;
+    m->needs_sync = 1;
+    for (h = (handle *)m->open_files; h; h = h->next)
+        if (h->ino == ino) h->modified = 1;
+}
+
+/* Called with the volume lock held. Failed commits stay pending for a later retry. */
+static int sync_pending(volume *m)
+{
+    if (!m->needs_sync) return 0;
+    if (efs_remote_sync(&m->worker)) {
+        if (!m->sync_error_logged)
+            logline(L"%ls: could not save changes to disk", m->letter);
+        m->sync_error_logged = 1;
+        return -1;
+    }
+    m->needs_sync = 0;
+    m->sync_error_logged = 0;
+    return 0;
+}
 #define PIPE_PATH_CHARS 2048
 typedef struct { DWORD result; wchar_t paths[PIPE_PATH_CHARS]; } pipe_reply;
 
@@ -533,8 +560,9 @@ static NTSTATUS op_create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     (void)attr; (void)sd; (void)alloc;
     ENTER(m);
     r = m->closing ? EFS_DENIED : efs_remote_create(&m->worker, (const u16 *)name, wcslen(name), (options & FILE_DIRECTORY_FILE) != 0, &n);
+    if (!r) m->needs_sync = 1;   /* creation can change directory and inode metadata */
     if (!r && (!(h = new_handle(m, &n, name)) || info(m, n.ino, fi))) r = EFS_IO;
-    if (!r) { h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
+    if (!r) { h->modified = 1; h->next = m->open_files; m->open_files = h; InterlockedIncrement(&m->open_handles); }
     LEAVE(m);
     if (r) { if (h) free(h->name); free(h); return status(r); }
     *ctx = h;
@@ -550,8 +578,9 @@ static NTSTATUS op_overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, BOOLEA
     int r;
     (void)attr; (void)replace; (void)alloc;
     ENTER(m);
-    r = h->locked || stale(m, h) ? EFS_DENIED : efs_remote_truncate(&m->worker, h->ino, 0);
-    if (!r) r = info(m, h->ino, fi);
+    r = h->locked || stale(m, h) ? EFS_DENIED : EFS_OK;
+    if (!r) { m->needs_sync = 1; r = efs_remote_truncate(&m->worker, h->ino, 0); }
+    if (!r) { mark_inode_modified(m, h->ino); r = info(m, h->ino, fi); }
     LEAVE(m);
     return status(r);
 }
@@ -560,11 +589,14 @@ static NTSTATUS op_overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, BOOLEA
 static VOID op_cleanup(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, ULONG flags)
 {
     volume *m = VOL(fs);
-    (void)ctx;
+    handle *h = (handle *)ctx;
     ENTER(m);
     if ((flags & FspCleanupDelete) && name) {
-        int r = efs_remote_remove(&m->worker, (const u16 *)name, wcslen(name));
+        int r;
+        m->needs_sync = 1;
+        r = efs_remote_remove(&m->worker, (const u16 *)name, wcslen(name));
         if (r) logline(L"%ls: delete of %ls failed (%d)", m->letter, name, r);
+        else if (h) mark_inode_modified(m, h->ino);
     }
     LEAVE(m);
 }
@@ -580,7 +612,12 @@ static VOID op_close(FSP_FILE_SYSTEM *fs, PVOID ctx)
     {   /* last handle of this file: give back space it was promised and never used */
         handle *other = (handle *)m->open_files;
         while (other && other->ino != h->ino) other = other->next;
-        if (!other && !h->isdir && m->writable) (void)efs_remote_release(&m->worker, h->ino);
+        if (!other) {
+            if (!h->isdir && m->writable) (void)efs_remote_release(&m->worker, h->ino);
+            /* Explorer advances the copy before it closes the handle. Do not let
+               the last close of a changed file complete with journal data in RAM. */
+            if (h->modified && m->writable) (void)sync_pending(m);
+        }
     }
     LEAVE(m);
     free(h->name);
@@ -617,9 +654,11 @@ static NTSTATUS op_write(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 off, 
             if (off >= st.size) len = 0;
             else if (len > st.size - off) len = (ULONG)(st.size - off);
         }
+        if (len) m->needs_sync = 1;   /* retain retry state even if a multi-chunk write fails part way */
         r = efs_remote_write(&m->worker, h->ino, off, buf, len);
     }
     if (!r && len) {
+        mark_inode_modified(m, h->ino);
         /* Cached data reaches us after the program may have set the file's time, as
            copying does. Put that time back; a direct write moves on from it. */
         handle *o;
@@ -643,6 +682,7 @@ static NTSTATUS op_flush(FSP_FILE_SYSTEM *fs, PVOID ctx, FSP_FSCTL_FILE_INFO *fi
     int r;
     ENTER(m);
     r = efs_remote_sync(&m->worker);
+    if (!r) { m->needs_sync = 0; m->sync_error_logged = 0; }
     if (!r && h) r = stale(m, h) ? EFS_DENIED : info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -670,9 +710,13 @@ static NTSTATUS op_basic_info(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attr, UINT6
     else if (written && !h->locked) {
         int64_t t = (int64_t)(written / 10000000u) - 11644473600LL;
         handle *o;
+        m->needs_sync = 1;
         r = efs_remote_set_mtime(&m->worker, h->ino, t);
-        if (!r) for (o = (handle *)m->open_files; o; o = o->next)
-            if (o->ino == h->ino) { o->has_mtime = 1; o->mtime = t; }
+        if (!r) {
+            mark_inode_modified(m, h->ino);
+            for (o = (handle *)m->open_files; o; o = o->next)
+                if (o->ino == h->ino) { o->has_mtime = 1; o->mtime = t; }
+        }
     }
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
@@ -688,8 +732,14 @@ static NTSTATUS op_file_size(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT64 size, BOOLEA
     int r;
     ENTER(m);
     r = stale(m, h) ? EFS_DENIED : efs_remote_getattr(&m->worker, h->ino, &st);
-    if (!r && (allocation ? size < st.size : size != st.size))
-        r = h->locked ? EFS_DENIED : efs_remote_truncate(&m->worker, h->ino, size);
+    if (!r && (allocation ? size < st.size : size != st.size)) {
+        if (h->locked) r = EFS_DENIED;
+        else {
+            m->needs_sync = 1;
+            r = efs_remote_truncate(&m->worker, h->ino, size);
+            if (!r) mark_inode_modified(m, h->ino);
+        }
+    }
     if (!r) r = info(m, h->ino, fi);
     LEAVE(m);
     return status(r);
@@ -714,6 +764,7 @@ static NTSTATUS op_rename(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR from, PWSTR to, 
     int r;
     (void)ctx;
     ENTER(m);
+    m->needs_sync = 1;
     r = efs_remote_rename(&m->worker, (const u16 *)from, wcslen(from), (const u16 *)to, wcslen(to), replace);
     LEAVE(m);
     return status(r);
@@ -974,7 +1025,7 @@ static void sync_all(void)
         volume *m = &mounts[i];
         if (!m->used) continue;
         ENTER(m);
-        if (efs_remote_sync(&m->worker)) logline(L"%ls: could not save changes to disk", m->letter);
+        (void)sync_pending(m);
         LEAVE(m);
     }
 }
@@ -1541,7 +1592,9 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv)
     EnterCriticalSection(&mounts_guard); rescan(); LeaveCriticalSection(&mounts_guard);
     wait[0] = stop_event; wait[1] = suspend_event; wait[2] = rescan_event;
     for (;;) {
-        DWORD r = WaitForMultipleObjects(3, wait, FALSE, 5000);
+        /* Commit dirty journal state at short intervals so write completion
+           cannot run far ahead of physical device activity. */
+        DWORD r = WaitForMultipleObjects(3, wait, FALSE, JOURNAL_SYNC_INTERVAL_MS);
         if (r == WAIT_TIMEOUT) { EnterCriticalSection(&mounts_guard); sync_all(); LeaveCriticalSection(&mounts_guard); continue; }
         if (r == WAIT_OBJECT_0 + 1) {
             EnterCriticalSection(&mounts_guard);
