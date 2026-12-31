@@ -164,11 +164,12 @@ goes through the journal first.
 Journaling helps the filesystem recover to a consistent state after a crash or
 power loss; it does **not** guarantee that every recent file change has been
 saved. An interrupted write or copy can leave recent data missing or a file
-partially written. File data is not held back in Windows' write cache, as with
-USB sticks formatted for Windows: copy progress follows what is really written.
-Files that are only read are cached. ExtWindows commits changes every few seconds, after at most
-32 MiB of writing, when a program flushes a file, and on unmount. Unmount the
-drive before unplugging it.
+partially written. File data is not held back in Windows' write cache. ExtWindows
+commits pending changes about every 250 ms while a volume is dirty, after at
+most 32 MiB of journal data, when a program flushes a file, when the last handle
+to a modified file closes, and on unmount. Copy progress can briefly get ahead
+of physical device writes between commits, then pause while pending journal
+data is written. Unmount the drive before unplugging it.
 
 A device must honour cache-flush requests for the strongest durability
 guarantees. Some USB storage devices do not reliably honour them.
