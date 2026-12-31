@@ -1889,13 +1889,17 @@ static int run(int argc, wchar_t **argv)
     wprintf(L"ExtWindows - ext2/3/4 drive tool.\n"
             L"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n"
             L"https://github.com/winfsp/winfsp\n\n"
-            L"  ExtWindows install [--current-user | --all-users] [--read-only]\n  ExtWindows uninstall\n"
-            L"  ExtWindows version\n  ExtWindows list                               (administrator)\n"
-            L"  ExtWindows format [X:]                         choose from a list   (administrator)\n"
-            L"  ExtWindows format <X:> <ext2|ext3|ext4|ntfs|exfat|fat32|fat> [label] [-y]   (administrator)\n"
-            L"  ExtWindows format <disk> <partition> <type> [label] [-y]                     (administrator)\n"
+            L"  ExtWindows install [--current-user | --all-users] [--read-only]   (administrator)\n"
+            L"  ExtWindows uninstall                                              (administrator)\n"
+            L"  ExtWindows version\n"
+            L"  ExtWindows list                                                   (administrator)\n"
+            L"  ExtWindows format [X:]                                            (administrator)\n"
+            L"  ExtWindows format <X:> <type> [label] [-y]                        (administrator)\n"
+            L"  ExtWindows format <disk> <partition> <type> [label] [-y]          (administrator)\n"
             L"  ExtWindows unmount <X:>\n"
-            L"  ExtWindows allow-write <X:> | deny-write <X:>   (administrator)\n");
+            L"  ExtWindows allow-write <X:> | deny-write <X:>                     (administrator)\n"
+            L"\n  <type> is ext2, ext3, ext4, ntfs, exfat, fat32 or fat.\n"
+            L"  format without a type lets you choose from a list.\n");
     return 1;
 }
 
