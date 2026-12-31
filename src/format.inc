@@ -169,20 +169,47 @@ static int powershell(const wchar_t *script)
 #define SELECT L"$ErrorActionPreference='Stop'; $p = @(Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu); " \
                L"if ($p.Count -ne 1) { exit 2 }; "
 
-/* tells Windows what the partition now holds */
-static int set_partition_type(int disk, const PARTITION_INFORMATION_EX *p, int type)
+/* Changes the partition's type in the partition table itself. PowerShell's Set-Partition
+   answers "Not Supported" for some drives. The partition is found by where it starts, every
+   other entry goes back as it was read, and the table is read again to see that it took. */
+static int set_partition_type(HANDLE disk, const PARTITION_INFORMATION_EX *p, int type)
 {
-    wchar_t script[1024], how[80];
-    if (p->PartitionStyle == PARTITION_STYLE_MBR)
-        _snwprintf(how, 80, L"-MbrType %d", type <= 4 ? 0x83 : type == FS_FAT32 ? 0x0C : type == FS_FAT ? 0x0E : 0x07);
-    else
-        _snwprintf(how, 80, L"-GptType '{%ls}'", type <= 4 ? L"0fc63daf-8483-4772-8e79-3d69d8477de4"
-                                                           : L"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7");
-    how[79] = 0;
-    if (_snwprintf(script, 1023, SELECT L"$p[0] | Set-Partition %ls", disk,
-                   (unsigned long long)p->StartingOffset.QuadPart, how) < 0) return -1;
-    script[1023] = 0;
-    return powershell(script);
+    static const GUID linux_data = {0x0fc63daf, 0x8483, 0x4772, {0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4}};
+    BYTE mbr = type <= 4 ? 0x83 : type == FS_FAT32 ? 0x0C : type == FS_FAT ? 0x0E : 0x07;
+    DRIVE_LAYOUT_INFORMATION_EX *l = layout(disk);
+    DWORD i, got, size;
+    int written = 0, rc = -1;
+    if (!l) return -1;
+    size = (DWORD)(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+                   + l->PartitionCount * sizeof(PARTITION_INFORMATION_EX));
+    for (;;) {
+        for (i = 0; i < l->PartitionCount; i++) {
+            PARTITION_INFORMATION_EX *e = &l->PartitionEntry[i];
+            if (e->StartingOffset.QuadPart != p->StartingOffset.QuadPart
+                || e->PartitionLength.QuadPart != p->PartitionLength.QuadPart) continue;
+            if (l->PartitionStyle == PARTITION_STYLE_MBR) {
+                if (written) rc = e->Mbr.PartitionType == mbr ? 0 : -1;
+                e->Mbr.PartitionType = mbr;
+            } else if (l->PartitionStyle == PARTITION_STYLE_GPT) {
+                const GUID *want = type <= 4 ? &linux_data : &basic_data;
+                if (written) rc = IsEqualGUID(&e->Gpt.PartitionType, want) ? 0 : -1;
+                e->Gpt.PartitionType = *want;
+            } else continue;
+            e->RewritePartition = TRUE;
+            break;
+        }
+        if (written || i == l->PartitionCount) break;
+        if (!disk_ioctl(disk, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, l, size, NULL, 0, &got)) {
+            wprintf(L"Writing the partition table failed (error %lu).\n", GetLastError());
+            break;
+        }
+        disk_ioctl(disk, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got);
+        written = 1;
+        free(l);
+        if (!(l = layout(disk))) return -1;
+    }
+    free(l);
+    return rc;
 }
 
 static int windows_format(int disk, const PARTITION_INFORMATION_EX *p, int type, const wchar_t *label)
@@ -190,7 +217,7 @@ static int windows_format(int disk, const PARTITION_INFORMATION_EX *p, int type,
     wchar_t script[1536];
     if (!SetEnvironmentVariableW(L"EXTWINDOWS_LABEL", label[0] ? label : NULL)) label = L"";
     /* the new volume takes a moment to appear */
-    if (_snwprintf(script, 1535, SELECT
+    if (_snwprintf(script, 1535, L"Update-HostStorageCache; " SELECT
             L"for ($i = 0; ; $i++) { try { $p[0] | Format-Volume -FileSystem %ls %ls -Force -Confirm:$false | Out-Null; break } "
             L"catch { if ($i -ge 9) { Write-Host $_; exit 1 }; Start-Sleep 1; Update-HostStorageCache } }; "
             L"$q = Get-Partition -DiskNumber %d | Where-Object Offset -eq %llu; "
@@ -329,7 +356,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
                 /* Windows denies the change while the volume is locked. */
                 int typed;
                 while (nlocks) CloseHandle(locks[--nlocks]);
-                typed = !set_partition_type(disk, p, type);
+                typed = !set_partition_type(s.h, p, type);
                 if (!typed)
                     wprintf(L"The partition type could not be changed, so ExtWindows will not show it yet.\n"
                             L"In diskpart: select disk %d, select partition %lu, set id=%ls override\n",
@@ -348,7 +375,7 @@ static int do_format(int disk, DWORD number, int type, const char *label, int ye
             int tries;
             /* The type goes first: if that fails, nothing has been lost. */
             while (nlocks) CloseHandle(locks[--nlocks]);
-            if (set_partition_type(disk, p, type)) wprintf(L"The partition type could not be changed. Nothing was erased.\n");
+            if (set_partition_type(s.h, p, type)) wprintf(L"The partition type could not be changed. Nothing was erased.\n");
             else {
                 for (tries = 0; (nlocks = lock_volumes(disk, s.base, s.len, locks)) < 0 && tries < 10; tries++) Sleep(1000);
                 if (nlocks < 0 || wipe_signatures(&s)) wprintf(L"The old file system could not be removed.\n");
