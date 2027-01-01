@@ -130,7 +130,11 @@ static void logline(const wchar_t *fmt, ...)
 /* ---- disks ---- */
 
 #define MAX_LOCKS 8
-typedef struct { HANDLE h; uint32_t sector; uint64_t base, len, disk_len; int write_allowed; } source;
+typedef struct {
+    HANDLE h; uint32_t sector; uint64_t base, len, disk_len; int write_allowed;
+    /* how long the drive itself takes, for the log */
+    struct { uint64_t bytes, writes, write_us, slowest_us, flushes, flush_us; } spent;
+} source;
 
 /* Raw disk handles are opened for overlapped I/O. Every worker request is
  * partition-relative; even sector-rounded read/modify/write spans are kept
@@ -246,14 +250,49 @@ static int dev_write(efs_dev *d, uint64_t off, const void *buf, uint32_t len)
 }
 static int dev_flush(efs_dev *d) { return FlushFileBuffers(((source *)d->ctx)->h) ? 0 : -1; }
 
+#define REPORT_EVERY (256u << 20)    /* bytes written between two log lines */
+
+static uint64_t microseconds(void)
+{
+    LARGE_INTEGER now, per_second;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&per_second);
+    return (uint64_t)((double)now.QuadPart * 1e6 / (double)per_second.QuadPart);
+}
+
+/* says how fast the drive took the data, so a slow copy can be put down to the drive or not */
+static void report_writes(source *s)
+{
+    if (!s->spent.writes || !s->spent.write_us) return;
+    logline(L"drive: wrote %.0f MiB in %llu requests, %.1f s (%.1f MB/s, slowest %llu ms); %llu flushes, %.1f s",
+            s->spent.bytes / 1048576.0, (unsigned long long)s->spent.writes, s->spent.write_us / 1e6,
+            (double)s->spent.bytes / (double)s->spent.write_us, (unsigned long long)(s->spent.slowest_us / 1000),
+            (unsigned long long)s->spent.flushes, s->spent.flush_us / 1e6);
+    memset(&s->spent, 0, sizeof s->spent);
+}
+
 /* All worker I/O is relative to m->src, whose base and length are fixed by
  * the broker's partition-layout scan. raw_io enforces those bounds. */
 static int broker_disk_io(void *ctx, int operation, uint64_t off, void *buf, uint32_t len)
 {
     source *s = (source *)ctx;
     if (operation == 0) return raw_io(s, off, buf, len, 0);
-    if (operation == 1) return raw_io(s, off, buf, len, 1);
-    if (operation == 2) return FlushFileBuffers(s->h) ? 0 : -1;
+    if (operation == 1 || operation == 2) {
+        uint64_t began = microseconds(), took;
+        int rc = operation == 1 ? raw_io(s, off, buf, len, 1) : FlushFileBuffers(s->h) ? 0 : -1;
+        took = microseconds() - began;
+        if (operation == 2) {
+            s->spent.flushes++;
+            s->spent.flush_us += took;
+        } else {
+            s->spent.bytes += len;
+            s->spent.writes++;
+            s->spent.write_us += took;
+            if (took > s->spent.slowest_us) s->spent.slowest_us = took;
+            if (s->spent.bytes >= REPORT_EVERY) report_writes(s);
+        }
+        return rc;
+    }
     return -1;
 }
 
@@ -854,6 +893,7 @@ static int unmount(volume *m, int force)
     ENTER(m);
     if (efs_remote_sync(&m->worker))
         logline(L"%ls: final flush failed; journal recovery may be needed on next mount", m->letter);
+    report_writes(&m->src);
     LEAVE(m);
     {   /* the dispatcher is gone, so these will never be closed by Windows */
         handle *h = (handle *)m->open_files;
@@ -1035,7 +1075,9 @@ static HANDLE open_disk(int disk, int write, uint32_t *sector, uint64_t *disk_le
     HANDLE h;
     _snwprintf(path, 64, L"\\\\.\\PhysicalDrive%d", disk);
     h = CreateFileW(path, write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                    /* nothing is held back by Windows; raw_io already uses whole sectors */
+                    FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, NULL);
     *sector = 0;
     *disk_len = 0;
     if (h == INVALID_HANDLE_VALUE) return h;
